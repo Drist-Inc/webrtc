@@ -12,6 +12,7 @@
 #define MODULES_AUDIO_DEVICE_WIN_AUDIO_DEVICE_MODULE_WIN_H_
 
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "api/audio/audio_device.h"
@@ -46,6 +47,9 @@ class AudioInput {
   virtual int RestartRecording() = 0;
   virtual bool Restarting() const = 0;
   virtual int SetSampleRate(uint32_t sample_rate) = 0;
+  virtual std::optional<AudioDeviceModule::Stats> GetStats() const {
+    return std::nullopt;
+  }
 };
 
 // This interface represents the main output-related parts of the complete

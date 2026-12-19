@@ -11,10 +11,12 @@
 #ifndef MODULES_AUDIO_DEVICE_WIN_CORE_AUDIO_INPUT_WIN_H_
 #define MODULES_AUDIO_DEVICE_WIN_CORE_AUDIO_INPUT_WIN_H_
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "api/audio/audio_device.h"
 #include "api/environment/environment.h"
@@ -53,6 +55,7 @@ class CoreAudioInput final : public CoreAudioBase, public AudioInput {
   int RestartRecording() override;
   bool Restarting() const override;
   int SetSampleRate(uint32_t sample_rate) override;
+  std::optional<AudioDeviceModule::Stats> GetStats() const override;
 
   CoreAudioInput(const CoreAudioInput&) = delete;
   CoreAudioInput& operator=(const CoreAudioInput&) = delete;
@@ -65,6 +68,8 @@ class CoreAudioInput final : public CoreAudioBase, public AudioInput {
   bool HandleStreamDisconnected();
 
   std::unique_ptr<FineAudioBuffer> fine_audio_buffer_;
+  std::vector<int16_t> silent_audio_;
+  std::atomic<uint64_t> captured_frames_{0};
   Microsoft::WRL::ComPtr<IAudioCaptureClient> audio_capture_client_;
   std::optional<double> qpc_to_100ns_;
 };

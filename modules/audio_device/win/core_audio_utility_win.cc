@@ -902,9 +902,12 @@ HRESULT SetClientProperties(IAudioClient2* client) {
   }
   AudioClientProperties props = {0};
   props.cbSize = sizeof(AudioClientProperties);
-  // Real-time VoIP communication.
-  // TODO(henrika): other categories?
-  props.eCategory = AudioCategory_Communications;
+  // Keep voice-specific processing for both capture and render, including after
+  // device changes, without ducking other applications. GameChat is the
+  // non-ducking equivalent of Communications; Other may change OEM mic gain.
+  // SetDuckingPreference only protects our own session from being ducked.
+  // https://learn.microsoft.com/windows/win32/api/audiosessiontypes/ne-audiosessiontypes-audio_stream_category
+  props.eCategory = AudioCategory_GameChat;
   // Hardware-offloaded audio processing allows the main audio processing tasks
   // to be performed outside the computer's main CPU. Check support and log the
   // result but hard-code `bIsOffload` to FALSE for now.
@@ -940,11 +943,35 @@ HRESULT SetClientProperties(IAudioClient2* client) {
   RTC_DLOG(LS_INFO) << "options: 0x" << webrtc::ToHex(props.Options);
 #endif
   error = client->SetClientProperties(&props);
+  if (error.Error() == E_INVALIDARG) {
+    // Older endpoints may reject GameChat, especially for capture. Retain the
+    // non-ducking behavior rather than making the audio device unavailable.
+    RTC_LOG(LS_WARNING) << "GameChat category unsupported; using Other";
+    props.eCategory = AudioCategory_Other;
+    error = client->SetClientProperties(&props);
+  }
   if (FAILED(error.Error())) {
     RTC_LOG(LS_ERROR) << "IAudioClient2::SetClientProperties failed: "
                       << ErrorToString(error);
   }
   return error.Error();
+}
+
+void PreventDuckingOtherStreams(IAudioClient* client) {
+  RTC_DCHECK(client);
+  ComPtr<IAudioClientDuckingControl> ducking_control;
+  _com_error error = client->GetService(IID_PPV_ARGS(&ducking_control));
+  if (error.Error() == E_NOINTERFACE) {
+    return;
+  }
+  if (SUCCEEDED(error.Error())) {
+    error = ducking_control->SetDuckingOptionsForCurrentStream(
+        AUDIO_DUCKING_OPTIONS_DO_NOT_DUCK_OTHER_STREAMS);
+  }
+  if (FAILED(error.Error())) {
+    RTC_LOG(LS_WARNING) << "Could not prevent ducking of other audio streams: "
+                        << ErrorToString(error);
+  }
 }
 
 HRESULT GetBufferSizeLimits(IAudioClient2* client,

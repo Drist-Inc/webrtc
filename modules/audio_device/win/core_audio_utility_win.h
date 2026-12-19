@@ -397,6 +397,8 @@ Microsoft::WRL::ComPtr<IAudioClient3> CreateClient3(absl::string_view device_id,
 // TODO(henrika): evaluate effect (if any).
 HRESULT SetClientProperties(IAudioClient2* client);
 
+void PreventDuckingOtherStreams(IAudioClient* client);
+
 // Returns the buffer size limits of the hardware audio engine in
 // 100-nanosecond units given a specified `format`. Does not require prior
 // audio stream initialization. The `client` argument must be an IAudioClient2

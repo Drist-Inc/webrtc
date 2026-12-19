@@ -121,6 +121,7 @@ int CoreAudioOutput::InitPlayout() {
     return -1;
   }
   RTC_DCHECK(audio_client_);
+  core_audio_utility::PreventDuckingOtherStreams(audio_client_.Get());
 
   // Configure the playout side of the audio device buffer using `format_`
   // after a trivial sanity check of the format structure.

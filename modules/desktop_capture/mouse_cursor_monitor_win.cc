@@ -106,7 +106,7 @@ void MouseCursorMonitorWin::Capture() {
   }
 
   if (!IsSameCursorShape(cursor_info, last_cursor_)) {
-    if (cursor_info.flags == CURSOR_SUPPRESSED) {
+    if (cursor_info.flags != CURSOR_SHOWING) {
       // The cursor is intentionally hidden now, send an empty bitmap.
       last_cursor_ = cursor_info;
       callback_->OnMouseCursor(new MouseCursor(
@@ -116,13 +116,6 @@ void MouseCursorMonitorWin::Capture() {
       // functions other than CreateCursor do not need to be actively destroyed.
       // And CloseHandle function (https://goo.gl/ja5ycW) does not close a
       // cursor, so assume a HCURSOR does not need to be closed.
-      if (cursor_info.flags == 0) {
-        // Host machine does not have a hardware mouse attached, we will send a
-        // default one instead.
-        // Note, Windows automatically caches cursor resource, so we do not need
-        // to cache the result of LoadCursor.
-        cursor_info.hCursor = LoadCursor(nullptr, IDC_ARROW);
-      }
       std::unique_ptr<MouseCursor> cursor(
           CreateMouseCursorFromHCursor(desktop_dc_, cursor_info.hCursor));
       if (cursor) {

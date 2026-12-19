@@ -334,6 +334,11 @@ class WindowsAudioDeviceModule : public AudioDeviceModuleForTest {
     return input_->Recording();
   }
 
+  std::optional<Stats> GetStats() const override {
+    RTC_DCHECK_RUN_ON(&thread_checker_);
+    return input_->GetStats();
+  }
+
   int32_t InitSpeaker() override {
     RTC_DLOG(LS_INFO) << __FUNCTION__;
     RTC_DCHECK_RUN_ON(&thread_checker_);

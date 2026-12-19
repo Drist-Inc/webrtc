@@ -27,7 +27,6 @@
 #include "rtc_base/checks.h"
 #include "rtc_base/logging.h"
 #include "rtc_base/numerics/safe_conversions.h"
-#include "rtc_base/zero_memory.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -140,6 +139,9 @@ int CoreAudioInput::InitRecording() {
   // size per callback used by Core Audio.
   // TODO(henrika): can we share one FineAudioBuffer with the output side?
   fine_audio_buffer_ = std::make_unique<FineAudioBuffer>(audio_device_buffer_);
+  // Silent packets must ignore the native data pointer. Allocate their zero
+  // PCM before starting the capture thread, also handling a null pointer.
+  silent_audio_.assign(format->nChannels * endpoint_buffer_size_frames_, 0);
 
   // Create an IAudioCaptureClient for an initialized IAudioClient.
   // The IAudioCaptureClient interface enables a client to read input data from
@@ -182,11 +184,18 @@ int CoreAudioInput::StartRecording() {
     audio_device_buffer_->StartRecording();
   }
 
+  // Start() spawns the capture thread before starting the audio client, so a
+  // callback can run before it returns. Publish the active state first.
+  is_active_ = true;
   if (!Start()) {
+    // A failed Start() joins the capture thread before returning.
+    is_active_ = false;
+    if (!IsRestarting()) {
+      audio_device_buffer_->StopRecording();
+    }
     return -1;
   }
 
-  is_active_ = true;
   return 0;
 }
 
@@ -265,6 +274,13 @@ int CoreAudioInput::SetSampleRate(uint32_t sample_rate) {
   RTC_DCHECK_RUN_ON(&thread_checker_);
   sample_rate_ = sample_rate;
   return 0;
+}
+
+std::optional<AudioDeviceModule::Stats> CoreAudioInput::GetStats() const {
+  AudioDeviceModule::Stats stats;
+  stats.total_capture_samples_count =
+      captured_frames_.load(std::memory_order_relaxed);
+  return stats;
 }
 
 void CoreAudioInput::ReleaseCOMObjects() {
@@ -358,21 +374,17 @@ bool CoreAudioInput::OnDataCallback(uint64_t device_frequency) {
       RTC_DLOG(LS_WARNING) << "AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR";
     }
 
-    // Treat all of the data in the packet as silence and ignore the actual
-    // data values when AUDCLNT_BUFFERFLAGS_SILENT is set.
+    const size_t num_samples = format_.Format.nChannels * num_frames_to_read;
+    const int16_t* recorded_data = reinterpret_cast<const int16_t*>(audio_data);
     if (flags & AUDCLNT_BUFFERFLAGS_SILENT) {
-      webrtc::ExplicitZeroMemory(
-          audio_data, format_.Format.nBlockAlign * num_frames_to_read);
-      RTC_DLOG(LS_WARNING) << "Captured audio is replaced by silence";
-    } else {
-      // Copy recorded audio in `audio_data` to the WebRTC sink using the
-      // FineAudioBuffer object.
-      fine_audio_buffer_->DeliverRecordedData(
-          std::span(reinterpret_cast<const int16_t*>(audio_data),
-                    format_.Format.nChannels * num_frames_to_read),
-
-          latency_ms_);
+      RTC_DCHECK_LE(num_samples, silent_audio_.size());
+      recorded_data = silent_audio_.data();
     }
+    // Deliver silent packets as zero PCM as well, keeping the transport's
+    // capture cadence and distinguishing a silent device from a failed stream.
+    fine_audio_buffer_->DeliverRecordedData(
+        std::span(recorded_data, num_samples), latency_ms_);
+    captured_frames_.fetch_add(num_frames_to_read, std::memory_order_relaxed);
 
     error = audio_capture_client_->ReleaseBuffer(num_frames_to_read);
     if (FAILED(error.Error())) {
