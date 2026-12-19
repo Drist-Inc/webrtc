@@ -262,6 +262,7 @@ rtc_library("webrtc_opus") {
   ]
 
   deps = [
+    "..:module_api_public",
     ":audio_coding_opus_common",
     ":audio_network_adaptor",
     "../../api:bitrate_allocation",
@@ -424,6 +425,11 @@ rtc_library("audio_network_adaptor") {
 }
 
 rtc_library("neteq") {
+  if (rtc_build_opus) {
+    # NetEq and its tests need the same experimental feature guard as Opus.
+    public_configs = [ "//third_party/opus:opus_config" ]
+  }
+
   visibility += webrtc_default_visibility
   sources = [
     "neteq/accelerate.cc",

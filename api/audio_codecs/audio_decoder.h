@@ -190,6 +190,12 @@ class AudioDecoder {
                                       int sample_rate_hz,
                                       int16_t* decoded,
                                       SpeechType* speech_type);
+
+ public:
+  // Optional recovery for audio already scheduled as concealment. This must
+  // leave the primary decoder and all scheduling state untouched.
+  virtual bool RecoverConcealment(uint32_t timestamp,
+                                  std::span<int16_t> output);
 };
 
 }  // namespace webrtc

@@ -175,4 +175,8 @@ AudioDecoder::SpeechType AudioDecoder::ConvertSpeechType(int16_t type) {
   }
 }
 
+bool AudioDecoder::RecoverConcealment(uint32_t, std::span<int16_t>) {
+  return false;
+}
+
 }  // namespace webrtc

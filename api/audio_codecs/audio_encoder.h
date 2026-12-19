@@ -238,6 +238,10 @@ class AudioEncoder {
   virtual void SetReceiverFrameLengthRange(int min_frame_length_ms,
                                            int max_frame_length_ms);
 
+  // Temporarily override the next Opus frame length. Passing `std::nullopt`
+  // restores the frame length requested by the encoder's normal adaptation.
+  virtual void SetFrameLengthOverride(std::optional<int> frame_length_ms) {}
+
   // Get statistics related to audio network adaptation.
   virtual ANAStats GetANAStats() const;
 

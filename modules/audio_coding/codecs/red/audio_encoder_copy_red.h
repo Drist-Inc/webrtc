@@ -43,6 +43,7 @@ class AudioEncoderCopyRed final : public AudioEncoder {
     ~Config();
     int payload_type;
     std::unique_ptr<AudioEncoder> speech_encoder;
+    bool stereo_full_history = false;
   };
 
   AudioEncoderCopyRed(Config&& config, const FieldTrialsView& field_trials);
@@ -72,6 +73,7 @@ class AudioEncoderCopyRed final : public AudioEncoder {
   void OnReceivedUplinkPacketLossFraction(
       float uplink_packet_loss_fraction) override;
   void OnReceivedUplinkAllocation(BitrateAllocationUpdate update) override;
+  void OnReceivedTargetAudioBitrate(int target_audio_bitrate_bps) override;
   void OnReceivedRtt(int rtt_ms) override;
   void OnReceivedOverhead(size_t overhead_bytes_per_packet) override;
   void SetReceiverFrameLengthRange(int min_frame_length_ms,
@@ -87,11 +89,17 @@ class AudioEncoderCopyRed final : public AudioEncoder {
                          Buffer* encoded) override;
 
  private:
+  void UpdateFullHistory(int target_audio_bitrate_bps);
+  void ClearHistory();
+
   std::unique_ptr<AudioEncoder> speech_encoder_;
   Buffer primary_encoded_;
   size_t max_packet_length_;
   int red_payload_type_;
-  std::list<std::pair<EncodedInfo, Buffer>> redundant_encodings_;
+  const size_t normal_history_depth_;
+  const bool stereo_full_history_;
+  bool full_history_active_ = false;
+  std::list<std::pair<EncodedInfoLeaf, Buffer>> redundant_encodings_;
 };
 
 }  // namespace webrtc

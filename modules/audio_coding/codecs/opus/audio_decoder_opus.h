@@ -14,6 +14,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <memory>
+#include <optional>
+#include <span>
 #include <vector>
 
 #include "api/audio_codecs/audio_decoder.h"
@@ -30,6 +33,8 @@ class AudioDecoderOpusImpl final : public AudioDecoder {
                                 int sample_rate_hz);
 
   ~AudioDecoderOpusImpl() override;
+  bool RecoverConcealment(uint32_t timestamp,
+                          std::span<int16_t> output) override;
 
   AudioDecoderOpusImpl(const AudioDecoderOpusImpl&) = delete;
   AudioDecoderOpusImpl& operator=(const AudioDecoderOpusImpl&) = delete;
@@ -63,6 +68,15 @@ class AudioDecoderOpusImpl final : public AudioDecoder {
   const size_t channels_;
   const int sample_rate_hz_;
   const bool generate_plc_;
+#if defined(WEBRTC_USE_OPUS_DRED)
+  struct OutputRecovery;
+  class OutputRecoveryFrame;
+  std::unique_ptr<OutputRecovery> output_recovery_;
+  bool output_recovery_enabled_ = false;
+  OpusDREDDecoder* dred_decoder_ = nullptr;
+  bool has_decoded_packet_ = false;
+  std::optional<uint32_t> next_primary_timestamp_;
+#endif
 };
 
 }  // namespace webrtc

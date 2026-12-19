@@ -889,8 +889,14 @@ POLICY_EXEMPT_FIELD_TRIALS: FrozenSet[FieldTrial] = frozenset([
 POLICY_EXEMPT_FIELD_TRIALS_DIGEST: str = \
     '7b54198aa41a9697e30a2311d2b542355771f40c'
 
+# This downstream-only experiment has no upstream issue. Keep it separate
+# from the upstream active registry and its bug-policy validation.
+DRISCORD_FIELD_TRIALS: FrozenSet[FieldTrial] = frozenset([
+    FieldTrial('WebRTC-Audio-OpusDred', 0, date(2027, 2, 24)),
+])
+
 REGISTERED_FIELD_TRIALS: FrozenSet[FieldTrial] = ACTIVE_FIELD_TRIALS.union(
-    POLICY_EXEMPT_FIELD_TRIALS)
+    POLICY_EXEMPT_FIELD_TRIALS, DRISCORD_FIELD_TRIALS)
 
 
 def todays_date() -> date:

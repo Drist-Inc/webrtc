@@ -10,6 +10,7 @@
 
 #include "modules/audio_coding/codecs/red/audio_encoder_copy_red.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -45,6 +46,8 @@ static constexpr size_t kRedLastHeaderLength =
 
 static constexpr size_t kRedNumberOfRedundantEncodings =
     1;  // The level of redundancy we support.
+constexpr size_t kFullHistoryFrames = 4;  // 40 ms at 10 ms per frame.
+constexpr int kFullHistoryBitrateBps = 384000;
 
 AudioEncoderCopyRed::Config::Config() = default;
 AudioEncoderCopyRed::Config::Config(Config&&) = default;
@@ -66,16 +69,21 @@ AudioEncoderCopyRed::AudioEncoderCopyRed(Config&& config,
     : speech_encoder_(std::move(config.speech_encoder)),
       primary_encoded_(Buffer::CreateWithCapacity(kAudioMaxRtpPacketLen)),
       max_packet_length_(kAudioMaxRtpPacketLen),
-      red_payload_type_(config.payload_type) {
+      red_payload_type_(config.payload_type),
+      normal_history_depth_(GetMaxRedundancyFromFieldTrial(field_trials)),
+      stereo_full_history_(config.stereo_full_history &&
+                           normal_history_depth_ > 0) {
   RTC_CHECK(speech_encoder_) << "Speech encoder not provided.";
 
-  auto number_of_redundant_encodings =
-      GetMaxRedundancyFromFieldTrial(field_trials);
-  for (size_t i = 0; i < number_of_redundant_encodings; i++) {
-    std::pair<EncodedInfo, Buffer> redundant;
-    redundant.second.EnsureCapacity(kAudioMaxRtpPacketLen);
-    redundant_encodings_.push_front(std::move(redundant));
+  const size_t capacity =
+      stereo_full_history_ ? std::max(normal_history_depth_, kFullHistoryFrames)
+                           : normal_history_depth_;
+  for (size_t i = 0; i < capacity; ++i) {
+    redundant_encodings_.emplace_back().second.EnsureCapacity(
+        kAudioMaxRtpPacketLen);
   }
+  if (stereo_full_history_)
+    UpdateFullHistory(speech_encoder_->GetTargetBitrate());
 }
 
 AudioEncoderCopyRed::~AudioEncoderCopyRed() = default;
@@ -108,6 +116,8 @@ AudioEncoder::EncodedInfo AudioEncoderCopyRed::EncodeImpl(
     uint32_t rtp_timestamp,
     std::span<const int16_t> audio,
     Buffer* encoded) {
+  const bool full_frame =
+      full_history_active_ && Num10MsFramesInNextPacket() == 1;
   primary_encoded_.Clear();
   EncodedInfo info =
       speech_encoder_->Encode(rtp_timestamp, audio, &primary_encoded_);
@@ -117,7 +127,8 @@ AudioEncoder::EncodedInfo AudioEncoderCopyRed::EncodeImpl(
   if (info.encoded_bytes == 0) {
     return info;
   }
-  if (info.encoded_bytes >= kRedMaxPacketSize) {
+  if (info.encoded_bytes >= kRedMaxPacketSize ||
+      info.encoded_bytes >= max_packet_length_) {
     // Fallback to the primary encoding if the encoded size is more than
     // what RED can encode as redundancy (1024 bytes). This can happen with
     // Opus stereo at the highest bitrate which consumes up to 1276 bytes.
@@ -127,21 +138,38 @@ AudioEncoder::EncodedInfo AudioEncoderCopyRed::EncodeImpl(
   RTC_DCHECK_GT(max_packet_length_, info.encoded_bytes);
 
   size_t header_length_bytes = kRedLastHeaderLength;
-  size_t bytes_available = max_packet_length_ - info.encoded_bytes;
-  auto it = redundant_encodings_.begin();
+  size_t bytes_available =
+      max_packet_length_ - info.encoded_bytes - kRedLastHeaderLength;
+  auto first = redundant_encodings_.begin();
+  auto last = redundant_encodings_.end();
+  if (full_history_active_) {
+    const uint32_t wanted = info.encoded_timestamp -
+                            RtpTimestampRateHz() * kFullHistoryFrames / 100;
+    auto matches = [wanted](const auto& frame) {
+      return frame.first.encoded_timestamp == wanted &&
+             frame.first.encoded_bytes > 0;
+    };
+    first = full_frame ? std::find_if(first, last, matches) : last;
+    if (first != last)
+      last = std::next(first);
+  } else {
+    last = std::next(first, normal_history_depth_);
+  }
+  auto it = first;
 
   // Determine how much redundancy we can fit into our packet by
   // iterating forward. This is determined both by the length as well
   // as the timestamp difference. The latter can occur with opus DTX which
   // has timestamp gaps of 400ms which exceeds REDs timestamp delta field size.
-  for (; it != redundant_encodings_.end(); it++) {
+  for (; it != last; ++it) {
     if (bytes_available < kRedHeaderLength + it->first.encoded_bytes) {
       break;
     }
     if (it->first.encoded_bytes == 0) {
       break;
     }
-    if (rtp_timestamp - it->first.encoded_timestamp >= kRedMaxTimestampDelta) {
+    if (info.encoded_timestamp - it->first.encoded_timestamp >=
+        kRedMaxTimestampDelta) {
       break;
     }
     bytes_available -= kRedHeaderLength + it->first.encoded_bytes;
@@ -153,7 +181,7 @@ AudioEncoder::EncodedInfo AudioEncoderCopyRed::EncodeImpl(
 
   // Iterate backwards and append the data.
   size_t header_offset = 0;
-  while (it != redundant_encodings_.begin()) {
+  while (it != first) {
     --it;
     encoded->AppendData(it->second);
 
@@ -180,19 +208,13 @@ AudioEncoder::EncodedInfo AudioEncoderCopyRed::EncodeImpl(
   RTC_DCHECK_EQ(header_offset, header_length_bytes - 1);
   encoded->data()[header_offset] = info.payload_type;
 
-  // Shift the redundant encodings if speech.
-  if (info.speech) {
-    auto rit = redundant_encodings_.rbegin();
-    for (auto next = std::next(rit); next != redundant_encodings_.rend();
-         rit++, next = std::next(rit)) {
-      rit->first = next->first;
-      rit->second.SetData(next->second);
-    }
-    it = redundant_encodings_.begin();
-    if (it != redundant_encodings_.end()) {
-      it->first = info;
-      it->second.SetData(primary_encoded_);
-    }
+  if (info.speech && !redundant_encodings_.empty() &&
+      (!full_history_active_ || full_frame)) {
+    auto oldest = std::prev(redundant_encodings_.end());
+    oldest->first = info;
+    oldest->second.SetData(primary_encoded_);
+    redundant_encodings_.splice(redundant_encodings_.begin(),
+                                redundant_encodings_, oldest);
   }
 
   // Update main EncodedInfo.
@@ -203,12 +225,23 @@ AudioEncoder::EncodedInfo AudioEncoderCopyRed::EncodeImpl(
 
 void AudioEncoderCopyRed::Reset() {
   speech_encoder_->Reset();
-  auto number_of_redundant_encodings = redundant_encodings_.size();
-  redundant_encodings_.clear();
-  for (size_t i = 0; i < number_of_redundant_encodings; i++) {
-    std::pair<EncodedInfo, Buffer> redundant;
-    redundant.second.EnsureCapacity(kAudioMaxRtpPacketLen);
-    redundant_encodings_.push_front(std::move(redundant));
+  ClearHistory();
+}
+
+void AudioEncoderCopyRed::ClearHistory() {
+  for (auto& frame : redundant_encodings_) {
+    frame.first = {};
+    frame.second.Clear();
+  }
+}
+
+void AudioEncoderCopyRed::UpdateFullHistory(int target_audio_bitrate_bps) {
+  const bool active = target_audio_bitrate_bps >= kFullHistoryBitrateBps;
+  if (active != full_history_active_) {
+    full_history_active_ = active;
+    speech_encoder_->SetFrameLengthOverride(active ? std::optional<int>(10)
+                                                   : std::nullopt);
+    ClearHistory();
   }
 }
 
@@ -251,6 +284,16 @@ void AudioEncoderCopyRed::OnReceivedUplinkAllocation(
   speech_encoder_->OnReceivedUplinkAllocation(update);
 }
 
+void AudioEncoderCopyRed::OnReceivedTargetAudioBitrate(
+    int target_audio_bitrate_bps) {
+  if (stereo_full_history_) {
+    speech_encoder_->OnReceivedTargetAudioBitrate(target_audio_bitrate_bps);
+    UpdateFullHistory(target_audio_bitrate_bps);
+  } else {
+    AudioEncoder::OnReceivedTargetAudioBitrate(target_audio_bitrate_bps);
+  }
+}
+
 std::optional<std::pair<TimeDelta, TimeDelta>>
 AudioEncoderCopyRed::GetFrameLengthRange() const {
   return speech_encoder_->GetFrameLengthRange();
@@ -261,14 +304,18 @@ void AudioEncoderCopyRed::OnReceivedRtt(int rtt_ms) {
 }
 
 void AudioEncoderCopyRed::OnReceivedOverhead(size_t overhead_bytes_per_packet) {
-  max_packet_length_ = kAudioMaxRtpPacketLen - overhead_bytes_per_packet;
+  max_packet_length_ =
+      kAudioMaxRtpPacketLen -
+      std::min(kAudioMaxRtpPacketLen, overhead_bytes_per_packet);
   return speech_encoder_->OnReceivedOverhead(overhead_bytes_per_packet);
 }
 
 void AudioEncoderCopyRed::SetReceiverFrameLengthRange(int min_frame_length_ms,
                                                       int max_frame_length_ms) {
-  return speech_encoder_->SetReceiverFrameLengthRange(min_frame_length_ms,
-                                                      max_frame_length_ms);
+  speech_encoder_->SetReceiverFrameLengthRange(min_frame_length_ms,
+                                               max_frame_length_ms);
+  if (full_history_active_)
+    speech_encoder_->SetFrameLengthOverride(10);
 }
 
 ANAStats AudioEncoderCopyRed::GetANAStats() const {
@@ -277,6 +324,10 @@ ANAStats AudioEncoderCopyRed::GetANAStats() const {
 
 std::span<std::unique_ptr<AudioEncoder>>
 AudioEncoderCopyRed::ReclaimContainedEncoders() {
+  if (full_history_active_) {
+    speech_encoder_->SetFrameLengthOverride(std::nullopt);
+    full_history_active_ = false;
+  }
   return std::span<std::unique_ptr<AudioEncoder>>(&speech_encoder_, 1);
 }
 

@@ -864,4 +864,43 @@ TEST(PacketBuffer, IsObsoleteTimestamp) {
   TestIsObsoleteTimestamp(0x7FFFFFFF);  // 2^31 - 1.
 }
 
+#if defined(WEBRTC_USE_OPUS_DRED)
+TEST(PacketBuffer, PrimaryRedAndFecBeatDredRegardlessOfCarrierOrder) {
+  TickTimer tick_timer;
+  StrictMock<MockStatisticsCalculator> mock_stats(&tick_timer);
+  DummyFieldTrials field_trials;
+  PacketBuffer buffer(field_trials, 10, &tick_timer, &mock_stats);
+  PacketGenerator gen(0, 0, 0, 10);
+  for (int codec_level : {0, 1}) {
+    for (int red_level : {0, 1, 2}) {
+      for (bool dred_first : {false, true}) {
+        for (bool dred_carrier_earlier : {false, true}) {
+          Packet dred = gen.NextPacket(10, nullptr);
+          dred.timestamp = 4711;
+          dred.sequence_number = dred_carrier_earlier ? 0xFFFF : 1;
+          dred.priority = Packet::Priority(2, 0);
+          Packet better = gen.NextPacket(10, nullptr);
+          better.timestamp = dred.timestamp;
+          better.sequence_number = 0;
+          better.priority = Packet::Priority(codec_level, red_level);
+          EXPECT_CALL(mock_stats, SecondaryPacketsDiscarded(1));
+          for (Packet* packet : dred_first
+                                    ? std::vector<Packet*>{&dred, &better}
+                                    : std::vector<Packet*>{&better, &dred}) {
+            EXPECT_EQ(PacketBuffer::kOK,
+                      buffer.InsertPacket(std::move(*packet), 10, 8000, 60));
+          }
+          ASSERT_EQ(buffer.NumPacketsInBuffer(), 1u);
+          const auto selected = buffer.GetNextPacket();
+          ASSERT_TRUE(selected);
+          EXPECT_EQ(selected->priority,
+                    Packet::Priority(codec_level, red_level));
+          EXPECT_EQ(selected->sequence_number, 0);
+        }
+      }
+    }
+  }
+}
+#endif
+
 }  // namespace webrtc

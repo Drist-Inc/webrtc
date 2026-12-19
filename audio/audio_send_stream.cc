@@ -20,6 +20,8 @@
 #include <utility>
 #include <vector>
 
+#include "absl/strings/match.h"
+#include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "api/audio/audio_frame.h"
@@ -651,6 +653,20 @@ bool AudioSendStream::SetupSendCodec(const Config& new_config) {
   if (spec.red_payload_type) {
     AudioEncoderCopyRed::Config red_config;
     red_config.payload_type = *spec.red_payload_type;
+    const auto packet_time_bound = [&](const char* name) {
+      const auto it = spec.format.parameters.find(name);
+      int milliseconds;
+      return it != spec.format.parameters.end() &&
+                     absl::SimpleAtoi(it->second, &milliseconds)
+                 ? milliseconds
+                 : 10;
+    };
+    red_config.stereo_full_history =
+        encoder->NumChannels() == 2 &&
+        absl::EqualsIgnoreCase(spec.format.name, "opus") &&
+        env_.field_trials().IsEnabled("WebRTC-Audio-StereoFullRed") &&
+        packet_time_bound("minptime") <= 10 &&
+        packet_time_bound("maxptime") >= 10;
     red_config.speech_encoder = std::move(encoder);
     encoder = std::make_unique<AudioEncoderCopyRed>(std::move(red_config),
                                                     env_.field_trials());

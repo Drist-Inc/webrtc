@@ -214,6 +214,16 @@ int16_t WebRtcOpus_SetPacketLossRate(OpusEncInst* inst, int32_t loss_rate) {
   }
 }
 
+#if defined(WEBRTC_USE_OPUS_DRED)
+int16_t WebRtcOpus_SetDredDuration(OpusEncInst* inst, int32_t duration_frames) {
+  if (!inst || !inst->encoder || inst->channels != 1) {
+    return -1;
+  }
+  return opus_encoder_ctl(inst->encoder,
+                          OPUS_SET_DRED_DURATION(duration_frames));
+}
+#endif
+
 int16_t WebRtcOpus_SetMaxPlaybackRate(OpusEncInst* inst, int32_t frequency_hz) {
   opus_int32 set_bandwidth;
 

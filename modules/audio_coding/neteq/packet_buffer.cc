@@ -42,7 +42,19 @@ class NewTimestampIsLarger {
  public:
   explicit NewTimestampIsLarger(const Packet& new_packet)
       : new_packet_(new_packet) {}
-  bool operator()(const Packet& packet) { return (new_packet_ >= packet); }
+  bool operator()(const Packet& packet) {
+#if defined(WEBRTC_USE_OPUS_DRED)
+    if (new_packet_.timestamp == packet.timestamp &&
+        (new_packet_.priority.codec_level >= 2 ||
+         packet.priority.codec_level >= 2)) {
+      // A later RED carrier may contain the original audio for a timestamp
+      // already covered by DRED. Select the better codec payload regardless
+      // of the carriers' RTP sequence numbers.
+      return new_packet_.priority >= packet.priority;
+    }
+#endif
+    return new_packet_ >= packet;
+  }
 
  private:
   const Packet& new_packet_;

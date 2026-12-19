@@ -134,6 +134,12 @@ int16_t WebRtcOpus_SetBitRate(OpusEncInst* inst, int32_t rate);
  */
 int16_t WebRtcOpus_SetPacketLossRate(OpusEncInst* inst, int32_t loss_rate);
 
+#if defined(WEBRTC_USE_OPUS_DRED)
+// Sets DRED's maximum history in 10 ms frames. Only single-stream mono is
+// supported here. Returns zero on success, nonzero when unavailable or invalid.
+int16_t WebRtcOpus_SetDredDuration(OpusEncInst* inst, int32_t duration_frames);
+#endif
+
 /****************************************************************************
  * WebRtcOpus_SetMaxPlaybackRate(...)
  *

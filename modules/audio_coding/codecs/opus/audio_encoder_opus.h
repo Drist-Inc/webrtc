@@ -97,6 +97,7 @@ class AudioEncoderOpusImpl final : public AudioEncoder {
   void OnReceivedOverhead(size_t overhead_bytes_per_packet) override;
   void SetReceiverFrameLengthRange(int min_frame_length_ms,
                                    int max_frame_length_ms) override;
+  void SetFrameLengthOverride(std::optional<int> frame_length_ms) override;
   ANAStats GetANAStats() const override;
   std::optional<std::pair<TimeDelta, TimeDelta> > GetFrameLengthRange()
       const override;
@@ -110,6 +111,7 @@ class AudioEncoderOpusImpl final : public AudioEncoder {
     return config_.application;
   }
   bool fec_enabled() const { return config_.fec_enabled; }
+  bool dred_enabled() const { return dred_enabled_; }
   size_t num_channels_to_encode() const { return num_channels_to_encode_; }
   int next_frame_length_ms() const { return next_frame_length_ms_; }
 
@@ -141,6 +143,7 @@ class AudioEncoderOpusImpl final : public AudioEncoder {
   void SetFrameLength(int frame_length_ms);
   void SetNumChannelsToEncode(size_t num_channels_to_encode);
   void SetProjectedPacketLossRate(float fraction);
+  void UpdatePacketLossRate();
 
   // TODO(minyue): remove "override" when we can deprecate
   // `AudioEncoder::SetTargetBitrate`.
@@ -162,11 +165,15 @@ class AudioEncoderOpusImpl final : public AudioEncoder {
   // 1 kbps range.
   std::vector<float> bitrate_multipliers_;
   float packet_loss_rate_;
+  bool dred_enabled_ = false;
   std::vector<int16_t> input_buffer_;
   OpusEncInst* inst_;
   uint32_t first_timestamp_in_buffer_;
   size_t num_channels_to_encode_;
   int next_frame_length_ms_;
+  std::optional<int> frame_length_override_ms_;
+  int receiver_min_frame_length_ms_ = 10;
+  int receiver_max_frame_length_ms_ = 120;
   int complexity_;
   std::unique_ptr<PacketLossFractionSmoother> packet_loss_fraction_smoother_;
   const AudioNetworkAdaptorCreator audio_network_adaptor_creator_;

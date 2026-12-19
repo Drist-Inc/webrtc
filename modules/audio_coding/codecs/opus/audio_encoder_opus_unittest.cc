@@ -203,6 +203,99 @@ TEST_P(AudioEncoderOpusTest, ResetWontChangeApplicationMode) {
             states->encoder->application());
 }
 
+TEST_P(AudioEncoderOpusTest, DredDisabledByDefault) {
+  auto states = CreateCodec(sample_rate_hz_, 1);
+  EXPECT_FALSE(states->encoder->dred_enabled());
+}
+
+#if defined(WEBRTC_USE_OPUS_DRED)
+TEST_P(AudioEncoderOpusTest, DredEnabledOnlyForMonoSpeech) {
+  FieldTrials field_trials =
+      CreateTestFieldTrials("WebRTC-Audio-OpusDred/Enabled/");
+  auto mono = CreateCodec(sample_rate_hz_, 1, &field_trials);
+  EXPECT_TRUE(mono->encoder->dred_enabled());
+  mono->encoder->Reset();
+  EXPECT_TRUE(mono->encoder->dred_enabled());
+  EXPECT_TRUE(mono->encoder->SetApplication(AudioEncoder::Application::kAudio));
+  EXPECT_FALSE(mono->encoder->dred_enabled());
+  EXPECT_TRUE(
+      mono->encoder->SetApplication(AudioEncoder::Application::kSpeech));
+  EXPECT_TRUE(mono->encoder->dred_enabled());
+
+  auto stereo = CreateCodec(sample_rate_hz_, 2, &field_trials);
+  EXPECT_FALSE(stereo->encoder->dred_enabled());
+  EXPECT_EQ(2u, stereo->encoder->NumChannels());
+  EXPECT_TRUE(
+      stereo->encoder->SetApplication(AudioEncoder::Application::kSpeech));
+  EXPECT_FALSE(stereo->encoder->dred_enabled());
+  EXPECT_EQ(2u, stereo->encoder->NumChannels());
+}
+
+TEST_P(AudioEncoderOpusTest, DredPreservesMeasuredLossAndBitrateBudget) {
+  FieldTrials field_trials =
+      CreateTestFieldTrials("WebRTC-Audio-OpusDred/Enabled/");
+  auto states = CreateCodec(sample_rate_hz_, 1, &field_trials);
+  EXPECT_TRUE(states->encoder->dred_enabled());
+  states->encoder->OnReceivedUplinkPacketLossFraction(0.0f);
+  EXPECT_FLOAT_EQ(0.0f, states->encoder->packet_loss_rate());
+  states->encoder->OnReceivedOverhead(64);
+  BitrateAllocationUpdate update;
+  update.target_bitrate = DataRate::BitsPerSec(64000);
+  states->encoder->OnReceivedUplinkAllocation(update);
+  EXPECT_EQ(38400, states->encoder->GetTargetBitrate());
+  states->encoder->Reset();
+  EXPECT_EQ(38400, states->encoder->GetTargetBitrate());
+
+  auto lossy = CreateCodec(sample_rate_hz_, 1, &field_trials);
+  lossy->encoder->OnReceivedUplinkPacketLossFraction(0.5f);
+  EXPECT_FLOAT_EQ(0.2f, lossy->encoder->packet_loss_rate());
+}
+
+TEST_P(AudioEncoderOpusTest, DredEmitsWithCleanPublisherUplink) {
+  FieldTrials field_trials =
+      CreateTestFieldTrials("WebRTC-Audio-OpusDred/Enabled/");
+  auto states = CreateCodec(sample_rate_hz_, 1, &field_trials);
+  ASSERT_TRUE(states->encoder->dred_enabled());
+  ASSERT_TRUE(states->encoder->SetFec(true));
+  states->encoder->OnReceivedTargetAudioBitrate(128000);
+  states->encoder->OnReceivedUplinkPacketLossFraction(0.0f);
+
+  int error = OPUS_OK;
+  std::unique_ptr<OpusDREDDecoder, decltype(&opus_dred_decoder_destroy)>
+      dred_decoder(opus_dred_decoder_create(&error), opus_dred_decoder_destroy);
+  ASSERT_EQ(OPUS_OK, error);
+  ASSERT_TRUE(dred_decoder);
+  std::unique_ptr<OpusDRED, decltype(&opus_dred_free)> dred(
+      opus_dred_alloc(&error), opus_dred_free);
+  ASSERT_EQ(OPUS_OK, error);
+  ASSERT_TRUE(dred);
+
+  std::vector<int16_t> audio(sample_rate_hz_ / 100);
+  uint32_t noise = 1;
+  bool found_dred = false;
+  for (uint32_t block = 0; block < 100; ++block) {
+    for (auto& sample : audio) {
+      noise = noise * 1664525u + 1013904223u;
+      sample = static_cast<int16_t>(static_cast<int>(noise >> 17) - 16384);
+    }
+    Buffer encoded;
+    auto info = states->encoder->Encode(block * 480, audio, &encoded);
+    if (info.encoded_bytes == 0) {
+      continue;
+    }
+    int dred_end = 0;
+    const int duration =
+        opus_dred_parse(dred_decoder.get(), dred.get(), encoded.data(),
+                        static_cast<opus_int32>(encoded.size()),
+                        sample_rate_hz_ / 10, sample_rate_hz_, &dred_end, 1);
+    ASSERT_GE(duration, 0);
+    found_dred |= duration > 0;
+  }
+  EXPECT_TRUE(found_dred);
+  EXPECT_FLOAT_EQ(0.0f, states->encoder->packet_loss_rate());
+}
+#endif
+
 TEST_P(AudioEncoderOpusTest, ToggleDtx) {
   auto states = CreateCodec(sample_rate_hz_, 2);
   // Enable DTX

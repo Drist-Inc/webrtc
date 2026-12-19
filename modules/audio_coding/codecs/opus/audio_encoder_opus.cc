@@ -389,6 +389,7 @@ AudioEncoderOpusImpl::AudioEncoderOpusImpl(
       bitrate_multipliers_(GetBitrateMultipliers(env_.field_trials())),
       packet_loss_rate_(0.0),
       inst_(nullptr),
+      next_frame_length_ms_(config_.frame_size_ms),
       packet_loss_fraction_smoother_(
           std::make_unique<PacketLossFractionSmoother>(
               env_.clock().CurrentTime())),
@@ -553,6 +554,29 @@ void AudioEncoderOpusImpl::SetReceiverFrameLengthRange(
   RTC_DCHECK(!audio_network_adaptor_);
   FindSupportedFrameLengths(min_frame_length_ms, max_frame_length_ms,
                             &config_.supported_frame_lengths_ms);
+  receiver_min_frame_length_ms_ = min_frame_length_ms;
+  receiver_max_frame_length_ms_ = max_frame_length_ms;
+  if (frame_length_override_ms_ &&
+      (*frame_length_override_ms_ < receiver_min_frame_length_ms_ ||
+       *frame_length_override_ms_ > receiver_max_frame_length_ms_)) {
+    frame_length_override_ms_.reset();
+    if (input_buffer_.empty())
+      config_.frame_size_ms = next_frame_length_ms_;
+  }
+}
+
+void AudioEncoderOpusImpl::SetFrameLengthOverride(
+    std::optional<int> frame_length_ms) {
+  if (frame_length_ms && (*frame_length_ms != 10 ||
+                          *frame_length_ms < receiver_min_frame_length_ms_ ||
+                          *frame_length_ms > receiver_max_frame_length_ms_)) {
+    frame_length_ms.reset();
+  }
+  frame_length_override_ms_ = frame_length_ms;
+  if (input_buffer_.empty()) {
+    config_.frame_size_ms =
+        frame_length_override_ms_.value_or(next_frame_length_ms_);
+  }
 }
 
 AudioEncoder::EncodedInfo AudioEncoderOpusImpl::EncodeImpl(
@@ -587,8 +611,9 @@ AudioEncoder::EncodedInfo AudioEncoderOpusImpl::EncodeImpl(
       });
   input_buffer_.clear();
 
-  // Will use new packet size for next encoding.
-  config_.frame_size_ms = next_frame_length_ms_;
+  // Apply the selected packet size only after the current packet is complete.
+  config_.frame_size_ms =
+      frame_length_override_ms_.value_or(next_frame_length_ms_);
 
   if (adjust_bandwidth_ && bitrate_changed_) {
     const auto bandwidth = GetNewBandwidth(config_, inst_);
@@ -632,6 +657,7 @@ bool AudioEncoderOpusImpl::RecreateEncoderInstance(
     AudioEncoderOpusConfig config) {
   if (!config.IsOk())
     return false;
+  next_frame_length_ms_ = config.frame_size_ms;
   config_ = std::move(config);
   return RecreateEncoderInstance();
 }
@@ -640,6 +666,10 @@ bool AudioEncoderOpusImpl::RecreateEncoderInstance() {
   if (inst_)
     RTC_CHECK_EQ(WebRtcOpus_EncoderFree(inst_), 0);
   input_buffer_.clear();
+  // Retain the normal adaptation target across Reset/SetApplication while the
+  // effective frame length may be temporarily overridden for redundancy.
+  config_.frame_size_ms =
+      frame_length_override_ms_.value_or(next_frame_length_ms_);
   input_buffer_.reserve(Num10msFramesPerPacket() * SamplesPer10msFrame());
   RTC_CHECK_EQ(
       WebRtcOpus_EncoderCreate(
@@ -669,16 +699,26 @@ bool AudioEncoderOpusImpl::RecreateEncoderInstance() {
   } else {
     RTC_CHECK_EQ(WebRtcOpus_DisableDtx(inst_), 0);
   }
-  RTC_CHECK_EQ(WebRtcOpus_SetPacketLossRate(
-                   inst_, static_cast<int32_t>(packet_loss_rate_ * 100 + .5)),
-               0);
+  dred_enabled_ = false;
+#if defined(WEBRTC_USE_OPUS_DRED)
+  if (env_.field_trials().IsEnabled("WebRTC-Audio-OpusDred") &&
+      config_.num_channels == 1 &&
+      config_.application == AudioEncoderOpusConfig::ApplicationMode::kVoip) {
+    // Opus counts 10 ms redundant frames, so ten means up to 100 ms.
+    const int status = WebRtcOpus_SetDredDuration(inst_, 10);
+    dred_enabled_ = status == 0;
+    if (!dred_enabled_) {
+      RTC_LOG(LS_WARNING) << "Opus DRED unavailable, CTL returned " << status;
+    }
+  }
+#endif
+  UpdatePacketLossRate();
   if (config_.cbr_enabled) {
     RTC_CHECK_EQ(WebRtcOpus_EnableCbr(inst_), 0);
   } else {
     RTC_CHECK_EQ(WebRtcOpus_DisableCbr(inst_), 0);
   }
   num_channels_to_encode_ = NumChannels();
-  next_frame_length_ms_ = config_.frame_size_ms;
   return true;
 }
 
@@ -707,10 +747,21 @@ void AudioEncoderOpusImpl::SetProjectedPacketLossRate(float fraction) {
   fraction = std::min(std::max(fraction, 0.0f), kMaxPacketLossFraction);
   if (packet_loss_rate_ != fraction) {
     packet_loss_rate_ = fraction;
-    RTC_CHECK_EQ(WebRtcOpus_SetPacketLossRate(
-                     inst_, static_cast<int32_t>(packet_loss_rate_ * 100 + .5)),
-                 0);
+    UpdatePacketLossRate();
   }
+}
+
+void AudioEncoderOpusImpl::UpdatePacketLossRate() {
+  // The SFU reports publisher uplink loss, which can be zero while a viewer
+  // loses packets. Keep a 5% projected-loss floor for the DRED experiment so
+  // Opus can budget redundancy on a clean uplink. Measured loss and its normal
+  // 20% cap stay unchanged. Libopus includes DRED in its total target bitrate
+  // and may omit it when that budget cannot afford redundant frames.
+  const float projected_loss =
+      std::max(packet_loss_rate_, dred_enabled_ ? 0.05f : 0.0f);
+  RTC_CHECK_EQ(WebRtcOpus_SetPacketLossRate(
+                   inst_, static_cast<int32_t>(projected_loss * 100 + .5)),
+               0);
 }
 
 void AudioEncoderOpusImpl::SetTargetBitrate(int bits_per_second) {
@@ -785,6 +836,10 @@ ANAStats AudioEncoderOpusImpl::GetANAStats() const {
 
 std::optional<std::pair<TimeDelta, TimeDelta> >
 AudioEncoderOpusImpl::GetFrameLengthRange() const {
+  if (frame_length_override_ms_) {
+    const auto duration = TimeDelta::Millis(*frame_length_override_ms_);
+    return {{duration, duration}};
+  }
   if (audio_network_adaptor_) {
     if (config_.supported_frame_lengths_ms.empty()) {
       return std::nullopt;

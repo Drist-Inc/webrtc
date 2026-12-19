@@ -363,6 +363,9 @@ int NetEqImpl::InsertPacket(const RTPHeader& rtp_header,
       update_sample_rate_and_channels = true;
       info.buffer_flush = true;
     }
+#if defined(WEBRTC_USE_OPUS_DRED)
+    const bool is_dred = packet.priority.codec_level >= 2;
+#endif
     int return_val = packet_buffer_->InsertPacket(
         std::move(packet), decoder_frame_length_, last_output_sample_rate_hz_,
         target_level_ms);
@@ -384,6 +387,13 @@ int NetEqImpl::InsertPacket(const RTPHeader& rtp_header,
       return kFail;
     }
 
+#if defined(WEBRTC_USE_OPUS_DRED)
+    // Synthetic recovery timestamps describe history in an arrived packet,
+    // not new network arrivals. Feeding them into the estimator adds delay.
+    if (is_dred) {
+      continue;
+    }
+#endif
     const bool should_update_stats = !new_codec_;
     auto relative_delay =
         controller_->PacketArrived(fs_hz_, should_update_stats, info);
@@ -728,6 +738,7 @@ int NetEqImpl::GetAudioInternal(AudioFrame* audio_frame,
   }
 
   algorithm_buffer_->Clear();
+  size_t concealed_prefix = output_size_samples_;
   switch (operation) {
     case Operation::kNormal: {
       DoNormal(decoded_buffer_.get(), length, speech_type, play_dtmf);
@@ -741,6 +752,10 @@ int NetEqImpl::GetAudioInternal(AudioFrame* audio_frame,
       break;
     }
     case Operation::kExpand: {
+      // Even NetEq's retained overlap belongs to the old decoded prefix.
+      // Preserve it and replace only samples appended by this expansion.
+      concealed_prefix =
+          std::min(output_size_samples_, sync_buffer_->FutureLength());
       RTC_DCHECK_EQ(return_value, 0);
       if (!current_rtp_payload_type_ || !DoCodecPlc()) {
         return_value = DoExpand(play_dtmf);
@@ -894,6 +909,22 @@ int NetEqImpl::GetAudioInternal(AudioFrame* audio_frame,
         last_mode_ == Mode::kCodecInternalCng || last_mode_ == Mode::kExpand ||
         last_mode_ == Mode::kCodecPlc)) {
     generated_noise_stopwatch_.reset();
+  }
+
+  if (!decode_return_value && !return_value &&
+      concealed_prefix < output_size_samples_ && !play_dtmf && !first_packet_ &&
+      last_decoded_type_ == AudioDecoder::kSpeech && !audio_frame->muted()) {
+    if (AudioDecoder* decoder = decoder_database_->GetActiveDecoder()) {
+      // Final output only: all primary decoder, buffer, controller, counters
+      // and RTP timestamp updates above have already followed baseline logic.
+      decoder->RecoverConcealment(
+          playout_timestamp_ - static_cast<uint32_t>(output_size_samples_) +
+              concealed_prefix,
+          std::span<int16_t>(audio_frame->mutable_data() +
+                                 concealed_prefix * audio_frame->num_channels_,
+                             (output_size_samples_ - concealed_prefix) *
+                                 audio_frame->num_channels_));
+    }
   }
 
   if (decode_return_value)

@@ -709,6 +709,26 @@ TEST_P(OpusTest, OpusEnableDisableFec) {
   EXPECT_EQ(0, WebRtcOpus_EncoderFree(opus_encoder_));
 }
 
+#if defined(WEBRTC_USE_OPUS_DRED)
+TEST_P(OpusTest, OpusSetDredDuration) {
+  EXPECT_EQ(-1, WebRtcOpus_SetDredDuration(nullptr, 10));
+  CreateSingleOrMultiStreamEncoder(&opus_encoder_, channels_, application_,
+                                   use_multistream_, encoder_sample_rate_hz_);
+  if (channels_ == 1 && !use_multistream_) {
+    EXPECT_EQ(0, WebRtcOpus_SetDredDuration(opus_encoder_, 10));
+    opus_int32 duration = 0;
+    EXPECT_EQ(OPUS_OK, opus_encoder_ctl(opus_encoder_->encoder,
+                                        OPUS_GET_DRED_DURATION(&duration)));
+    EXPECT_EQ(10, duration);
+    EXPECT_NE(0, WebRtcOpus_SetDredDuration(opus_encoder_, -1));
+    EXPECT_EQ(0, WebRtcOpus_SetDredDuration(opus_encoder_, 0));
+  } else {
+    EXPECT_EQ(-1, WebRtcOpus_SetDredDuration(opus_encoder_, 10));
+  }
+  EXPECT_EQ(0, WebRtcOpus_EncoderFree(opus_encoder_));
+}
+#endif
+
 TEST_P(OpusTest, OpusEnableDisableDtx) {
   // Test without creating encoder memory.
   EXPECT_EQ(-1, WebRtcOpus_EnableDtx(opus_encoder_));

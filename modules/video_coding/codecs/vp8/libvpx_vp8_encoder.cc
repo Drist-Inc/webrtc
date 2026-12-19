@@ -32,6 +32,8 @@
 #include "api/units/timestamp.h"
 #include "api/video/corruption_detection/corruption_detection_settings_generator.h"
 #include "api/video/encoded_image.h"
+#include "api/video/i420_buffer.h"
+#include "api/video/nv12_buffer.h"
 #include "api/video/render_resolution.h"
 #include "api/video/video_bitrate_allocation.h"
 #include "api/video/video_bitrate_allocator.h"
@@ -1564,8 +1566,29 @@ std::vector<scoped_refptr<VideoFrameBuffer>> LibvpxVp8Encoder::PrepareBuffers(
             ? buffer.get()
             : prepared_buffers.back().get();
 
-    auto scaled_buffer =
-        buffer_to_scale->Scale(raw_images_[i].d_w, raw_images_[i].d_h);
+    const int scaled_width = static_cast<int>(raw_images_[i].d_w);
+    const int scaled_height = static_cast<int>(raw_images_[i].d_h);
+    scoped_refptr<VideoFrameBuffer> scaled_buffer;
+    if (buffer_to_scale->type() == VideoFrameBuffer::Type::kNV12) {
+      scoped_refptr<NV12Buffer> pooled =
+          scaled_buffer_pools_[i].CreateNV12Buffer(scaled_width, scaled_height);
+      if (pooled) {
+        pooled->CropAndScaleFrom(*buffer_to_scale->GetNV12(), 0, 0,
+                                 buffer_to_scale->width(),
+                                 buffer_to_scale->height());
+        scaled_buffer = std::move(pooled);
+      }
+    } else if (buffer_to_scale->type() == VideoFrameBuffer::Type::kI420) {
+      scoped_refptr<I420Buffer> pooled =
+          scaled_buffer_pools_[i].CreateI420Buffer(scaled_width, scaled_height);
+      if (pooled) {
+        pooled->ScaleFrom(*buffer_to_scale->GetI420());
+        scaled_buffer = std::move(pooled);
+      }
+    }
+    if (!scaled_buffer) {
+      scaled_buffer = buffer_to_scale->Scale(scaled_width, scaled_height);
+    }
     if (scaled_buffer->type() == VideoFrameBuffer::Type::kNative) {
       auto mapped_scaled_buffer =
           scaled_buffer->GetMappedFrameBuffer(mapped_type);
