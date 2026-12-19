@@ -7,6 +7,7 @@
 # be found in the AUTHORS file in the root of the source tree.
 
 if (is_android) {
+  import("//build/config/c++/c++.gni")
   import("//build/config/android/config.gni")
   import("//build/config/android/rules.gni")
   import("//third_party/jni_zero/jni_zero.gni")
@@ -27,12 +28,58 @@ if (is_android) {
   # Aggregate targets #
   #####################
 
+  # Wrap the JNI registration target in a non-JNI group name so
+  # build/config/android/internal_rules.gni accepts it as a build-order dep
+  # while public_deps exposes the generated GEN_JNI and J/N srcjar to GN.
+  group("libwebrtc_registration_deps") {
+    public_deps = [ ":libjingle_peerconnection_so__jni_registration" ]
+  }
+
+  # Final JNI dispatch classes are normally compiled by an APK target. The
+  # standalone SDK must carry them for applications that load their own library.
+  rtc_android_library("libwebrtc_jni_java") {
+    # srcjar_deps removes GEN_JNI placeholders. This is the final dispatch class.
+    srcjars = [
+      "$target_gen_dir/libjingle_peerconnection_so__jni_registration.srcjar",
+    ]
+    deps = [
+      ":audio_api_java",
+      ":base_java",
+      ":camera_java",
+      ":filevideo_java",
+      ":hwcodecs_java",
+      ":java_audio_device_module_java",
+      ":libaom_av1_encoder_java",
+      ":libjingle_peerconnection_metrics_default_java",
+      ":libwebrtc_registration_deps",
+      ":peerconnection_java",
+      ":screencapturer_java",
+      ":surfaceviewrenderer_java",
+      ":video_api_java",
+      ":video_java",
+      "../../rtc_base:base_java",
+      "//third_party/jni_zero:jni_zero_java",
+    ]
+  }
+
   dist_jar("libwebrtc") {
     _target_dir_name = get_label_info(":$target_name", "dir")
     output = "${root_out_dir}/lib.java${_target_dir_name}/${target_name}.jar"
-    direct_deps_only = true
+    direct_deps_only = false
     use_unprocessed_jars = true
     requires_android = true
+
+    # Qt's Gradle dependencies provide these annotations and the Kotlin runtime.
+    jar_excluded_patterns = [
+      "androidx/annotation/**",
+      "kotlin/**",
+      "org/intellij/lang/annotations/**",
+      "org/jetbrains/annotations/**",
+      "META-INF/*.kotlin_module",
+      "META-INF/androidx/annotation/**",
+      "META-INF/maven/org.jetbrains/annotations/**",
+      "META-INF/versions/*/module-info.class",
+    ]
 
     deps = [
       ":audio_api_java",
@@ -46,6 +93,7 @@ if (is_android) {
       ":java_audio_device_module_java",
       ":libaom_av1_encoder_java",
       ":libjingle_peerconnection_metrics_default_java",
+      ":libwebrtc_jni_java",
       ":libvpx_vp8_java",
       ":libvpx_vp9_java",
       ":peerconnection_java",
@@ -95,10 +143,14 @@ if (is_android) {
     public_deps = [  # no-presubmit-check TODO(webrtc:8603)
       ":base_jni",
       ":builtin_audio_codecs_jni",
+      ":dav1d_av1_jni",
       ":default_video_codec_factory_jni",
       ":environment_jni",
       ":java_audio_device_module_jni",
+      ":libaom_av1_encoder_jni",
+      ":libjingle_peerconnection_metrics_default_jni",
       ":peerconnection_jni",
+      ":video_egl_jni",
       ":video_jni",
       "../../api:create_peerconnection_factory",
     ]
@@ -113,6 +165,14 @@ if (is_android) {
       "-lEGL",
       "-Wl,--build-id",
     ]
+
+    if (!use_custom_libcxx && current_cpu == "arm64") {
+      # Chromium disables the compiler driver's unwinder. Match the NDK r27
+      # libc++ used by the application instead of building another C++ runtime.
+      libs = [
+        "$android_ndk_root/toolchains/llvm/prebuilt/linux-x86_64/lib/clang/18/lib/linux/aarch64/libunwind.a",
+      ]
+    }
 
     deps = [
       ":base_jni",
@@ -129,7 +189,22 @@ if (is_android) {
     output_extension = "so"
 
     # All APKs that use this shared library must depend on this list of targets
-    java_targets = [ ":libjingle_peerconnection_metrics_default_java" ]
+    java_targets = [
+      ":audio_api_java",
+      ":base_java",
+      ":camera_java",
+      ":filevideo_java",
+      ":hwcodecs_java",
+      ":java_audio_device_module_java",
+      ":libaom_av1_encoder_java",
+      ":libjingle_peerconnection_metrics_default_java",
+      ":peerconnection_java",
+      ":screencapturer_java",
+      ":surfaceviewrenderer_java",
+      ":video_api_java",
+      ":video_java",
+      "../../rtc_base:base_java",
+    ]
   }
 
   #######################
