@@ -89,10 +89,7 @@ class PacketArrivalHistory {
     }
   };
   int GetPacketArrivalDelayMs(const PacketArrival& packet_arrival) const;
-  // Checks if the packet is older than the window size.
-  bool IsObsolete(const PacketArrival& packet_arrival) const;
-  // Check if the packet exists or fully overlaps with a packet in the history.
-  bool Contains(const PacketArrival& packet_arrival) const;
+
   const TickTimer* tick_timer_;
   const int window_size_ms_;
   int sample_rate_khz_ = 0;

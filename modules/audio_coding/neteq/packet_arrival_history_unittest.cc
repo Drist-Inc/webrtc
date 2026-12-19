@@ -168,5 +168,42 @@ TEST_F(PacketArrivalHistoryTest, OverlappingPacketShouldNotBeInserted) {
                                kFrameSizeSamples / 2));
 }
 
+TEST_F(PacketArrivalHistoryTest, OverlapAcrossWrapBeforeAndAfterReordering) {
+  const uint32_t first = 0u - kFrameSizeSamples / 2;
+  EXPECT_TRUE(history_.Insert(first, kFrameSizeSamples));
+  EXPECT_FALSE(history_.Insert(0, kFrameSizeSamples / 2));
+  IncrementTime(2 * kFrameSizeMs);
+  const uint32_t last = first + 2 * kFrameSizeSamples;
+  EXPECT_TRUE(history_.Insert(last, kFrameSizeSamples));
+  EXPECT_FALSE(history_.Insert(last, kFrameSizeSamples));
+  EXPECT_FALSE(history_.Insert(0, kFrameSizeSamples / 2));
+
+  const uint32_t middle = first + kFrameSizeSamples;
+  EXPECT_TRUE(history_.Insert(middle, kFrameSizeSamples));
+  EXPECT_FALSE(history_.Insert(middle, kFrameSizeSamples));
+  EXPECT_EQ(history_.size(), 3u);
+  EXPECT_TRUE(history_.IsNewestRtpTimestamp(last));
+  EXPECT_EQ(history_.GetDelayMs(middle), kFrameSizeMs);
+  EXPECT_EQ(history_.GetMaxDelayMs(), 0);
+}
+
+TEST_F(PacketArrivalHistoryTest,
+       WindowKeepsBoundaryAndExpiresReorderedPackets) {
+  EXPECT_EQ(InsertPacketAndGetDelay(0), 0);
+  IncrementTime(kWindowSizeMs + kFrameSizeMs);
+  EXPECT_EQ(InsertPacketAndGetDelay(kWindowSizeMs), kFrameSizeMs);
+  EXPECT_EQ(InsertPacketAndGetDelay(-kFrameSizeMs), 2 * kFrameSizeMs);
+  EXPECT_EQ(history_.size(), 3u);
+  EXPECT_EQ(history_.GetMaxDelayMs(), kFrameSizeMs);
+
+  IncrementTime(kWindowSizeMs);
+  EXPECT_EQ(InsertPacketAndGetDelay(kWindowSizeMs), 0);
+  EXPECT_EQ(history_.size(), 2u);
+  EXPECT_EQ(history_.GetMaxDelayMs(), 0);
+  EXPECT_FALSE(history_.Insert(timestamp_ - kWindowSizeMs * kFsKhz - 1,
+                               kFrameSizeSamples));
+  EXPECT_TRUE(history_.IsNewestRtpTimestamp(timestamp_));
+}
+
 }  // namespace
 }  // namespace webrtc

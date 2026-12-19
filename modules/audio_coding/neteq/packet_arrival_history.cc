@@ -12,6 +12,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <iterator>
+#include <utility>
 
 #include "api/neteq/tick_timer.h"
 #include "rtc_base/checks.h"
@@ -28,27 +30,46 @@ bool PacketArrivalHistory::Insert(uint32_t rtp_timestamp,
       tick_timer_->ticks() * tick_timer_->ms_per_tick() * sample_rate_khz_;
   PacketArrival packet(timestamp_unwrapper_.Unwrap(rtp_timestamp),
                        arrival_timestamp, packet_length_samples);
-  if (IsObsolete(packet)) {
+  const int64_t window_samples = window_size_ms_ * sample_rate_khz_;
+  const bool advances_window =
+      history_.empty() || packet.rtp_timestamp > history_.rbegin()->first;
+  if (!advances_window &&
+      packet.rtp_timestamp + window_samples < history_.rbegin()->first) {
     return false;
   }
-  if (Contains(packet)) {
+
+  // Even a newer timestamp can fall inside the last packet.
+  auto next = advances_window ? history_.end()
+                              : history_.upper_bound(packet.rtp_timestamp);
+  if (next != history_.begin() && std::prev(next)->second.contains(packet)) {
     return false;
   }
-  history_.emplace(packet.rtp_timestamp, packet);
-  if (packet != history_.rbegin()->second) {
-    // Packet was reordered.
+  if (!advances_window) {
+    // Reordered packets don't affect delay extrema.
+    history_.emplace_hint(next, packet.rtp_timestamp, packet);
     return true;
   }
-  // Remove old packets.
-  while (IsObsolete(history_.begin()->second)) {
+
+  // Reuse an expired node instead of allocating one per in-order packet.
+  decltype(history_)::node_type expired;
+  while (!history_.empty() &&
+         history_.begin()->first + window_samples < packet.rtp_timestamp) {
     if (history_.begin()->second == min_packet_arrivals_.front()) {
       min_packet_arrivals_.pop_front();
     }
     if (history_.begin()->second == max_packet_arrivals_.front()) {
       max_packet_arrivals_.pop_front();
     }
-    history_.erase(history_.begin());
+    expired = history_.extract(history_.begin());
   }
+  if (expired.empty()) {
+    history_.emplace_hint(history_.end(), packet.rtp_timestamp, packet);
+  } else {
+    expired.key() = packet.rtp_timestamp;
+    expired.mapped() = packet;
+    history_.insert(history_.end(), std::move(expired));
+  }
+
   // Ensure ordering constraints.
   while (!min_packet_arrivals_.empty() &&
          packet <= min_packet_arrivals_.back()) {
@@ -109,24 +130,6 @@ int PacketArrivalHistory::GetPacketArrivalDelayMs(
           (packet_arrival.rtp_timestamp / sample_rate_khz_ -
            min_packet_arrivals_.front().rtp_timestamp / sample_rate_khz_),
       0);
-}
-
-bool PacketArrivalHistory::IsObsolete(
-    const PacketArrival& packet_arrival) const {
-  if (history_.empty()) {
-    return false;
-  }
-  return packet_arrival.rtp_timestamp + window_size_ms_ * sample_rate_khz_ <
-         history_.rbegin()->second.rtp_timestamp;
-}
-
-bool PacketArrivalHistory::Contains(const PacketArrival& packet_arrival) const {
-  auto it = history_.upper_bound(packet_arrival.rtp_timestamp);
-  if (it == history_.begin()) {
-    return false;
-  }
-  --it;
-  return it->second.contains(packet_arrival);
 }
 
 }  // namespace webrtc
