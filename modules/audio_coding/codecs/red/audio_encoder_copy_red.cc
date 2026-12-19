@@ -46,6 +46,8 @@ static constexpr size_t kRedLastHeaderLength =
 
 static constexpr size_t kRedNumberOfRedundantEncodings =
     1;  // The level of redundancy we support.
+constexpr int kCleanReports = 5;
+constexpr uint32_t kReportTimeoutSeconds = 3;
 constexpr size_t kFullHistoryFrames = 4;  // 40 ms at 10 ms per frame.
 constexpr int kFullHistoryBitrateBps = 384000;
 
@@ -72,7 +74,10 @@ AudioEncoderCopyRed::AudioEncoderCopyRed(Config&& config,
       red_payload_type_(config.payload_type),
       normal_history_depth_(GetMaxRedundancyFromFieldTrial(field_trials)),
       stereo_full_history_(config.stereo_full_history &&
-                           normal_history_depth_ > 0) {
+                           normal_history_depth_ > 0),
+      adaptive_stereo_(stereo_full_history_ &&
+                       field_trials.Lookup("WebRTC-Audio-StereoFullRed") ==
+                           "Enabled-Adaptive") {
   RTC_CHECK(speech_encoder_) << "Speech encoder not provided.";
 
   const size_t capacity =
@@ -149,7 +154,9 @@ AudioEncoder::EncodedInfo AudioEncoderCopyRed::EncodeImpl(
       return frame.first.encoded_timestamp == wanted &&
              frame.first.encoded_bytes > 0;
     };
-    first = full_frame ? std::find_if(first, last, matches) : last;
+    first = full_frame && !SkipStereoCopy(info.encoded_timestamp)
+                ? std::find_if(first, last, matches)
+                : last;
     if (first != last)
       last = std::next(first);
   } else {
@@ -234,7 +241,22 @@ void AudioEncoderCopyRed::Reset() {
   ClearHistory();
 }
 
+bool AudioEncoderCopyRed::SkipStereoCopy(uint32_t timestamp) {
+  if (!clean_reports_)
+    return false;
+  if (timestamp - last_report_timestamp_ >
+      kReportTimeoutSeconds * RtpTimestampRateHz()) {
+    clean_reports_ = 0;
+    return false;
+  }
+  if (clean_reports_ < kCleanReports)
+    return false;
+  skip_next_copy_ = !skip_next_copy_;
+  return skip_next_copy_;
+}
+
 void AudioEncoderCopyRed::ClearHistory() {
+  clean_reports_ = 0;
   for (auto& frame : redundant_encodings_) {
     frame.first = {};
     frame.second.Clear();
@@ -283,6 +305,24 @@ void AudioEncoderCopyRed::OnReceivedUplinkPacketLossFraction(
     float uplink_packet_loss_fraction) {
   speech_encoder_->OnReceivedUplinkPacketLossFraction(
       uplink_packet_loss_fraction);
+  // Uplink feedback cannot describe SFU-to-viewer loss. Keep this opt-in.
+  if (!adaptive_stereo_ || !full_history_active_)
+    return;
+  const auto& latest = redundant_encodings_.front().first;
+  if (uplink_packet_loss_fraction != 0 || !latest.encoded_bytes) {
+    clean_reports_ = 0;
+    return;
+  }
+  const uint32_t elapsed = latest.encoded_timestamp - last_report_timestamp_;
+  const uint32_t rate = RtpTimestampRateHz();
+  if (clean_reports_ && elapsed < rate / 2)
+    return;
+  if (!clean_reports_ || elapsed > kReportTimeoutSeconds * rate) {
+    clean_reports_ = 0;
+    skip_next_copy_ = false;
+  }
+  last_report_timestamp_ = latest.encoded_timestamp;
+  clean_reports_ = std::min(clean_reports_ + 1, kCleanReports);
 }
 
 void AudioEncoderCopyRed::OnReceivedUplinkAllocation(

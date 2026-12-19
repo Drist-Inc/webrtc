@@ -91,6 +91,7 @@ class AudioEncoderCopyRed final : public AudioEncoder {
  private:
   void UpdateFullHistory(int target_audio_bitrate_bps);
   void ClearHistory();
+  bool SkipStereoCopy(uint32_t timestamp);
 
   std::unique_ptr<AudioEncoder> speech_encoder_;
   Buffer primary_encoded_;
@@ -99,6 +100,10 @@ class AudioEncoderCopyRed final : public AudioEncoder {
   const size_t normal_history_depth_;
   const bool stereo_full_history_;
   bool full_history_active_ = false;
+  const bool adaptive_stereo_;
+  int clean_reports_ = 0;
+  uint32_t last_report_timestamp_ = 0;
+  bool skip_next_copy_ = false;
   std::list<std::pair<EncodedInfoLeaf, Buffer>> redundant_encodings_;
 };
 

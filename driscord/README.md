@@ -44,3 +44,30 @@ bytes. These numbers exclude actual Opus encoding, network and playback.
 | 160 B, two copies | 88.27 | 63.77 | 83.41 | 62.18 |
 | 320 B, two copies | 95.05 | 73.59 | 91.33 | 67.41 |
 | 960 B, no copy fits | 56.44 | 57.69 | 48.61 | 48.22 |
+
+## Media experiments against 0476147725
+
+Build `neteq_bench.cc` and `pacer_bench.cc` with the same commands as RED,
+substituting the benchmark name. Use each SDK's own headers when compiling.
+Run `--verify` with both binaries and compare their output with `cmp`.
+Use a pinned CPU, alternate the order and compare medians over repeated runs.
+
+- NetEq reuses expired arrival-history nodes. In 21 paired runs on the 5950X,
+  median Opus insertion time fell from 544 to 483 ns (ordered) and 669 to
+  622 ns (loss, duplicates and reordering). PCM and playout traces matched.
+  After warm-up, 640,000 ordered insertions needed zero new history nodes.
+  Peak live allocations fell by only 64 bytes.
+- The pacer skips rotating a single stream. With 96 video packets per burst,
+  queue CPU time fell about 5% and requested allocation bytes fell 14%.
+  Peak queue memory rose 512 bytes. Full-controller timings were inconclusive.
+  The simulated maximum voice wait stayed 750 microseconds with default pacing.
+- VideoStreamEncoder bypasses its preparation queue only when mapping is
+  synchronous and no older frames are pending. The 120/144/240 FPS LiveKit
+  benchmark checks decoded arrival gaps. A higher decoded FPS was not observed.
+- `red_bench --adaptive` checks the experimental `Enabled-Adaptive` group of
+  `WebRTC-Audio-StereoFullRed`. Five clean uplink reports at least 500 ms apart
+  allow every other 40 ms copy to be skipped. Loss or feedback expiry after
+  three seconds restores full coverage. The 400-packet synthetic clean span
+  used 289,200 instead of 386,000 payload bytes. Only 200 frames had a backup.
+  Keep this opt-in because SFU feedback cannot detect viewer-only loss.
+  The primary stream and microphone DRED configuration stay unchanged.

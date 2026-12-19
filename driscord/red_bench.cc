@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <initializer_list>
 #include <memory>
 #include <optional>
@@ -38,9 +39,16 @@ constexpr int kPackets = 500000;
 
 class RedTrials final : public FieldTrialsView {
  public:
+  explicit RedTrials(bool adaptive = false) : adaptive_(adaptive) {}
+
   std::string Lookup(absl::string_view key) const override {
+    if (key == "WebRTC-Audio-StereoFullRed")
+      return adaptive_ ? "Enabled-Adaptive" : "Enabled";
     return key == "WebRTC-Audio-Red-For-Opus" ? "Enabled-2" : "";
   }
+
+ private:
+  const bool adaptive_;
 };
 
 class FakeEncoder final : public AudioEncoder {
@@ -168,6 +176,53 @@ void Verify(AudioEncoderCopyRed& red, FakeEncoder& fake) {
     emit(bytes);
 }
 
+void CompareAdaptive() {
+  auto config = [] {
+    AudioEncoderCopyRed::Config c;
+    c.payload_type = 63;
+    c.stereo_full_history = true;
+    c.speech_encoder = std::make_unique<FakeEncoder>(480);
+    return c;
+  };
+  AudioEncoderCopyRed original(config(), RedTrials());
+  AudioEncoderCopyRed adaptive(config(), RedTrials(true));
+  Buffer a, b;
+  uint32_t timestamp = 0u - 600 * kStep;
+  size_t baseline_bytes = 0, adaptive_bytes = 0, protected_frames = 0;
+  for (int tick = 0; tick < 1800; ++tick) {
+    if (tick && tick <= 1400 && tick % 100 == 0) {
+      // Repeated reports for a single packet must not accelerate recovery.
+      for (int i = 0; i < 6; ++i)
+        adaptive.OnReceivedUplinkPacketLossFraction(0);
+    }
+    if (tick == 900)
+      adaptive.OnReceivedUplinkPacketLossFraction(0.01f);
+    a.Clear();
+    b.Clear();
+    original.Encode(timestamp, kAudio, &a);
+    const auto sent = adaptive.Encode(timestamp, kAudio, &b);
+    const bool reduced =
+        ((tick >= 500 && tick < 900) || (tick >= 1400 && tick < 1700)) &&
+        tick % 2 == 0;
+    RTC_CHECK_GE(a.size(), 480u);
+    if (tick >= 500 && tick < 900) {
+      baseline_bytes += a.size();
+      adaptive_bytes += b.size();
+      protected_frames += !sent.redundant.empty();
+    }
+    RTC_CHECK_EQ(b.size(), reduced ? 481u : a.size());
+    RTC_CHECK_EQ(sent.encoded_timestamp, timestamp);
+    RTC_CHECK_EQ(
+        std::memcmp(a.data() + a.size() - 480, b.data() + b.size() - 480, 480),
+        0);
+    if (!reduced)
+      RTC_CHECK_EQ(std::memcmp(a.data(), b.data(), a.size()), 0);
+    timestamp += kStep;
+  }
+  printf("clean_packets=400 full_bytes=%zu adaptive_bytes=%zu protected=%zu\n",
+         baseline_bytes, adaptive_bytes, protected_frames);
+}
+
 int64_t ThreadTimeNs() {
   timespec now;
   RTC_CHECK_EQ(clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now), 0);
@@ -210,9 +265,13 @@ void Run(const char* name, size_t bytes, bool full_history, bool verify) {
 }  // namespace webrtc
 
 int main(int argc, char** argv) {
+  if (argc == 2 && std::string_view(argv[1]) == "--adaptive") {
+    webrtc::CompareAdaptive();
+    return 0;
+  }
   const bool verify = argc == 2 && std::string_view(argv[1]) == "--verify";
   if (argc != 1 && !verify) {
-    fprintf(stderr, "Usage: red_bench [--verify]\n");
+    fprintf(stderr, "Usage: red_bench [--verify|--adaptive]\n");
     return 1;
   }
   if (!verify)
