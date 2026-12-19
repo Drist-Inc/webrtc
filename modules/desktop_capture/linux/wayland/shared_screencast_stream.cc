@@ -75,10 +75,10 @@ constexpr int CursorMetaSize(int w, int h) {
           w * h * kBytesPerPixel);
 }
 
-constexpr PipeWireVersion kDmaBufModifierMinVersion = {.major = 0,
+const PipeWireVersion kDmaBufModifierMinVersion = {.major = 0,
                                                        .minor = 3,
                                                        .micro = 33};
-constexpr PipeWireVersion kDropSingleModifierMinVersion = {.major = 0,
+const PipeWireVersion kDropSingleModifierMinVersion = {.major = 0,
                                                            .minor = 3,
                                                            .micro = 40};
 
@@ -102,6 +102,7 @@ class SharedScreenCastStreamPrivate {
   void SetObserver(SharedScreenCastStream::Observer* observer) {
     observer_ = observer;
   }
+  void SetDmaBufConsumer(SharedScreenCastStream::DmaBufConsumer* consumer);
   void SetSharedMemoryFactory(
       std::unique_ptr<webrtc::SharedMemoryFactory> shared_memory_factory) {
     shared_memory_factory_ = std::move(shared_memory_factory);
@@ -122,6 +123,8 @@ class SharedScreenCastStreamPrivate {
   std::vector<const spa_pod*> BuildFormatParams(SpaPodDynamicBuilder& builder);
 
   SharedScreenCastStream::Observer* observer_ = nullptr;
+  std::atomic<SharedScreenCastStream::DmaBufConsumer*> dmabuf_consumer_{
+      nullptr};
 
   // Track damage region updates that were reported since the last time
   // frame was captured
@@ -204,6 +207,11 @@ class SharedScreenCastStreamPrivate {
         pw_loop_destroy_source(pw_thread_loop_get_loop(main_loop), renegotiate);
         renegotiate = nullptr;
       }
+      if (process_event) {
+        pw_loop_destroy_source(pw_thread_loop_get_loop(main_loop),
+                               process_event);
+        process_event = nullptr;
+      }
 
       if (core) {
         pw_core_disconnect(core);
@@ -232,9 +240,13 @@ class SharedScreenCastStreamPrivate {
     struct pw_core* core = nullptr;
     struct pw_stream* stream = nullptr;
     struct spa_source* renegotiate = nullptr;
+    struct spa_source* process_event = nullptr;
   };
 
   std::unique_ptr<PipeWireInitializer> pw_initializer_;
+  // The data callback can still signal during pw_.reset() until stream teardown.
+  pw_loop* process_loop_ = nullptr;
+  spa_source* process_event_ = nullptr;
   std::unique_ptr<PipeWireThreadLoop> pw_;
 
   spa_hook spa_core_listener_;
@@ -267,7 +279,7 @@ class SharedScreenCastStreamPrivate {
 
   struct spa_video_info_raw spa_video_format_ = {};
 
-  void ProcessBuffer(pw_buffer* buffer);
+  void ProcessBuffer(pw_buffer* buffer, uint32_t skipped_buffers);
   bool ProcessMemFDBuffer(pw_buffer* buffer,
                           DesktopFrame& frame,
                           const DesktopVector& offset);
@@ -293,7 +305,7 @@ class SharedScreenCastStreamPrivate {
                                    pw_stream_state old_state,
                                    pw_stream_state state,
                                    const char* error_message);
-  static void OnStreamProcess(void* data);
+  static void OnStreamProcess(void* data, uint64_t);
   // This will be invoked in case we fail to process DMA-BUF PW buffer using
   // negotiated stream parameters (modifier). We will drop the modifier we
   // failed to use and try to use a different one or fallback to shared memory
@@ -483,13 +495,14 @@ void SharedScreenCastStreamPrivate::OnStreamParamChanged(
 }
 
 // static
-void SharedScreenCastStreamPrivate::OnStreamProcess(void* data) {
+void SharedScreenCastStreamPrivate::OnStreamProcess(void* data, uint64_t) {
   SharedScreenCastStreamPrivate* that =
       static_cast<SharedScreenCastStreamPrivate*>(data);
   RTC_DCHECK(that);
 
   struct pw_buffer* next_buffer;
   struct pw_buffer* buffer = nullptr;
+  uint32_t skipped_buffers = 0;
 
   next_buffer = pw_stream_dequeue_buffer(that->pw_->stream);
   while (next_buffer) {
@@ -497,6 +510,7 @@ void SharedScreenCastStreamPrivate::OnStreamProcess(void* data) {
     next_buffer = pw_stream_dequeue_buffer(that->pw_->stream);
 
     if (next_buffer) {
+      ++skipped_buffers;
       pw_stream_queue_buffer(that->pw_->stream, buffer);
     }
   }
@@ -518,7 +532,7 @@ void SharedScreenCastStreamPrivate::OnStreamProcess(void* data) {
     return;
   }
 
-  that->ProcessBuffer(buffer);
+  that->ProcessBuffer(buffer, skipped_buffers);
 
   pw_stream_queue_buffer(that->pw_->stream, buffer);
 }
@@ -619,7 +633,12 @@ bool SharedScreenCastStreamPrivate::StartScreenCastStream(
   pw_stream_events_.version = PW_VERSION_STREAM_EVENTS;
   pw_stream_events_.state_changed = &OnStreamStateChanged;
   pw_stream_events_.param_changed = &OnStreamParamChanged;
-  pw_stream_events_.process = &OnStreamProcess;
+  // Consume synchronously so a second graph cycle cannot hide the only
+  // frame of an idle desktop. Keep frame processing off the realtime thread.
+  pw_stream_events_.process = [](void* data) {
+    auto* that = static_cast<SharedScreenCastStreamPrivate*>(data);
+    pw_loop_signal_event(that->process_loop_, that->process_event_);
+  };
 
   {
     PipeWireThreadLoopLock thread_loop_lock(pw_->main_loop);
@@ -638,6 +657,14 @@ bool SharedScreenCastStreamPrivate::StartScreenCastStream(
 
     pw_core_add_listener(pw_->core, &spa_core_listener_, &pw_core_events_,
                          this);
+
+    process_loop_ = pw_thread_loop_get_loop(pw_->main_loop);
+    process_event_ = pw_loop_add_event(process_loop_, OnStreamProcess, this);
+    if (!process_event_) {
+      RTC_LOG(LS_ERROR) << "Failed to create PipeWire frame event";
+      return false;
+    }
+    pw_->process_event = process_event_;
 
     // Add an event that can be later invoked by pw_loop_signal_event()
     pw_->renegotiate = pw_loop_add_event(
@@ -670,8 +697,11 @@ bool SharedScreenCastStreamPrivate::StartScreenCastStream(
     SpaPodDynamicBuilder builder;
     std::vector<const spa_pod*> params = BuildFormatParams(builder);
 
+    const auto flags = static_cast<pw_stream_flags>(
+        PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_RT_PROCESS |
+        PW_STREAM_FLAG_ASYNC);
     if (pw_stream_connect(pw_->stream, PW_DIRECTION_INPUT, pw_stream_node_id_,
-                          PW_STREAM_FLAG_AUTOCONNECT, params.data(),
+                          flags, params.data(),
                           params.size()) != 0) {
       RTC_LOG(LS_ERROR) << "Could not connect receiving stream";
       return false;
@@ -733,6 +763,16 @@ void SharedScreenCastStreamPrivate::UpdateScreenCastStreamFrameRate(
                        pw_->renegotiate);
 }
 
+void SharedScreenCastStreamPrivate::SetDmaBufConsumer(
+    SharedScreenCastStream::DmaBufConsumer* consumer) {
+  if (pw_) {
+    PipeWireThreadLoopLock thread_loop_lock(pw_->main_loop);
+    dmabuf_consumer_ = consumer;
+  } else {
+    dmabuf_consumer_ = consumer;
+  }
+}
+
 void SharedScreenCastStreamPrivate::StopScreenCastStream() {
   StopAndCleanupStream();
 }
@@ -780,6 +820,8 @@ void SharedScreenCastStreamPrivate::StopAndCleanupStream() {
   }
 
   pw_.reset();
+  process_event_ = nullptr;
+  process_loop_ = nullptr;
 
   // Reset any session-specific resolution after tearing down the active session
   // so a reused stream starting a new session with 0x0 falls back to
@@ -860,7 +902,8 @@ void SharedScreenCastStreamPrivate::UpdateFrameUpdatedRegions(
 }
 
 RTC_NO_SANITIZE("cfi-icall")
-void SharedScreenCastStreamPrivate::ProcessBuffer(pw_buffer* buffer) {
+void SharedScreenCastStreamPrivate::ProcessBuffer(pw_buffer* buffer,
+                                                 uint32_t skipped_buffers) {
   int64_t capture_start_time_nanos = TimeNanos();
   if (callback_) {
     callback_->OnFrameCaptureStart();
@@ -1052,6 +1095,45 @@ void SharedScreenCastStreamPrivate::ProcessBuffer(pw_buffer* buffer) {
           ? videocrop_metadata.region.position.x
           : 0;
   DesktopVector offset = DesktopVector(x_offset, y_offset);
+
+  if (spa_buffer->datas[0].type == SPA_DATA_DmaBuf) {
+    for (uint32_t i = 0; i < spa_buffer->n_datas; ++i) {
+      if (!spa_buffer->datas[i].chunk) {
+        RTC_LOG(LS_INFO) << "Dropping DMA-BUF buffer with missing plane chunk";
+        if (observer_) {
+          observer_->OnBufferCorruptedData();
+        }
+        return;
+      }
+    }
+    SharedScreenCastStream::DmaBufConsumer* dmabuf_consumer =
+        dmabuf_consumer_.load();
+    if (dmabuf_consumer) {
+      SharedScreenCastStream::DmaBufFrame dmabuf;
+      dmabuf.skipped_buffers = skipped_buffers;
+      if (auto* header = static_cast<spa_meta_header*>(
+              spa_buffer_find_meta_data(spa_buffer, SPA_META_Header,
+                                        sizeof(spa_meta_header)))) {
+        dmabuf.pts_ns = header->pts;
+      }
+      dmabuf.drm_format = SpaPixelFormatToDrmFormat(spa_video_format_.format);
+      dmabuf.modifier = static_cast<uint64_t>(modifier_);
+      dmabuf.buffer_size = stream_size_;
+      dmabuf.content = DesktopRect::MakeOriginSize(offset, frame_size_);
+      for (uint32_t i = 0; i < spa_buffer->n_datas; ++i) {
+        dmabuf.planes.push_back(
+            {static_cast<int>(spa_buffer->datas[i].fd),
+             spa_buffer->datas[i].chunk->offset,
+             static_cast<uint32_t>(spa_buffer->datas[i].chunk->stride)});
+      }
+      if (dmabuf_consumer->OnDmaBufFrame(dmabuf)) {
+        MutexLock latest_frame_lock(&latest_frame_lock_);
+        latest_available_frame_ = nullptr;
+        damage_region_.Clear();
+        return;
+      }
+    }
+  }
 
   MutexLock lock(&queue_lock_);
 
@@ -1316,6 +1398,10 @@ void SharedScreenCastStream::SetUseDamageRegion(bool use_damage_region) {
 void SharedScreenCastStream::SetObserver(
     SharedScreenCastStream::Observer* observer) {
   private_->SetObserver(observer);
+}
+
+void SharedScreenCastStream::SetDmaBufConsumer(DmaBufConsumer* consumer) {
+  private_->SetDmaBufConsumer(consumer);
 }
 
 void SharedScreenCastStream::SetSharedMemoryFactory(

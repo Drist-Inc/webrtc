@@ -34,7 +34,7 @@
 
 namespace webrtc {
 
-constexpr PipeWireVersion kReentrantDeinitMinVersion = {.major = 0,
+const PipeWireVersion kReentrantDeinitMinVersion = {.major = 0,
                                                         .minor = 3,
                                                         .micro = 49};
 

@@ -798,8 +798,12 @@ void AudioMixerManagerLinuxPulse::PaSourceInfoCallbackHandler(
 
 void AudioMixerManagerLinuxPulse::WaitForOperationCompletion(
     pa_operation* paOperation) const {
-  while (LATE(pa_operation_get_state)(paOperation) == PA_OPERATION_RUNNING) {
-    LATE(pa_threaded_mainloop_wait)(_paMainloop);
+  if (!WaitForPulse(_paMainloop, [paOperation] {
+        return LATE(pa_operation_get_state)(paOperation) !=
+               PA_OPERATION_RUNNING;
+      })) {
+    RTC_LOG(LS_ERROR) << "PulseAudio did not answer in time";
+    LATE(pa_operation_cancel)(paOperation);
   }
 
   LATE(pa_operation_unref)(paOperation);

@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <vector>
 
 #include "api/ref_counted_base.h"
 #include "api/scoped_refptr.h"
@@ -55,6 +56,36 @@ class RTC_EXPORT SharedScreenCastStream
     virtual ~Observer() = default;
   };
 
+  struct DmaBufPlane {
+    int fd = -1;
+    uint32_t offset = 0;
+    uint32_t stride = 0;
+  };
+
+  struct DmaBufFrame {
+    uint32_t skipped_buffers = 0;
+    int64_t pts_ns = -1;
+    uint32_t drm_format = 0;
+    uint64_t modifier = 0;
+    DesktopSize buffer_size;
+    DesktopRect content;
+    std::vector<DmaBufPlane> planes;
+  };
+
+  // Receives DMA-BUF buffers on the PipeWire thread before they are imported
+  // into a DesktopFrame. The file descriptors stay owned by PipeWire and are
+  // valid only during the call. Returning true means every GPU read of the
+  // buffer has finished: the buffer is queued back, no DesktopFrame is made and
+  // CaptureFrame() returns no frame for it. Returning false imports the buffer
+  // into a DesktopFrame as before.
+  class DmaBufConsumer {
+   public:
+    virtual bool OnDmaBufFrame(const DmaBufFrame& frame) = 0;
+
+   protected:
+    virtual ~DmaBufConsumer() = default;
+  };
+
   static scoped_refptr<SharedScreenCastStream> CreateDefault();
   static scoped_refptr<SharedScreenCastStream> CreateWithEglDmaBuf(
       std::unique_ptr<EglDmaBuf> egl_dmabuf);
@@ -70,6 +101,8 @@ class RTC_EXPORT SharedScreenCastStream
   void UpdateScreenCastStreamFrameRate(uint32_t frame_rate);
   void SetUseDamageRegion(bool use_damage_region);
   void SetObserver(SharedScreenCastStream::Observer* observer);
+  // Safe from any thread: it waits for a buffer that is being processed.
+  void SetDmaBufConsumer(DmaBufConsumer* consumer);
   void SetSharedMemoryFactory(
       std::unique_ptr<webrtc::SharedMemoryFactory> shared_memory_factory);
   void StopScreenCastStream();

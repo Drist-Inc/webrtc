@@ -14,6 +14,8 @@
 #include <cstdint>
 #include <cstring>
 
+#include <sys/time.h>
+
 #include "api/audio/audio_device.h"
 #include "api/audio/audio_device_defines.h"
 #include "api/units/time_delta.h"
@@ -47,6 +49,47 @@ WebRTCPulseSymbolTable* GetPulseSymbolTable() {
               GetPulseSymbolTable(), sym)
 
 namespace webrtc {
+namespace {
+
+constexpr TimeDelta kPulseAnswerTimeout = TimeDelta::Seconds(5);
+
+struct PulseWaitTimer {
+  pa_threaded_mainloop* mainloop;
+  bool fired = false;
+};
+
+void OnPulseWaitTimeout(pa_mainloop_api*,
+                        pa_time_event*,
+                        const struct timeval*,
+                        void* userdata) {
+  auto* timer = static_cast<PulseWaitTimer*>(userdata);
+  timer->fired = true;
+  LATE(pa_threaded_mainloop_signal)(timer->mainloop, 0);
+}
+
+}  // namespace
+
+bool WaitForPulse(pa_threaded_mainloop* mainloop,
+                  FunctionView<bool()> settled) {
+  if (settled()) {
+    return true;
+  }
+
+  struct timeval deadline;
+  gettimeofday(&deadline, nullptr);
+  deadline.tv_sec += kPulseAnswerTimeout.seconds();
+  PulseWaitTimer timer{mainloop};
+  pa_mainloop_api* api = LATE(pa_threaded_mainloop_get_api)(mainloop);
+  pa_time_event* event =
+      api->time_new(api, &deadline, OnPulseWaitTimeout, &timer);
+  while (!settled() && !(event && timer.fired)) {
+    LATE(pa_threaded_mainloop_wait)(mainloop);
+  }
+  if (event) {
+    api->time_free(event);
+  }
+  return settled();
+}
 
 AudioDeviceLinuxPulse::AudioDeviceLinuxPulse()
     : _ptrAudioBuffer(nullptr),
@@ -1403,6 +1446,14 @@ void AudioDeviceLinuxPulse::PaSourceInfoCallbackHandler(const pa_source_info* i,
 
 void AudioDeviceLinuxPulse::PaServerInfoCallbackHandler(
     const pa_server_info* i) {
+  // libpulse passes null when the query fails, including when it times out on
+  // a stalled server. Keep the current values (a zero sample rate then fails
+  // InitPulseAudio) and wake the waiting thread.
+  if (!i) {
+    LATE(pa_threaded_mainloop_signal)(_paMainloop, 0);
+    return;
+  }
+
   // Use PA native sampling rate
   sample_rate_hz_ = i->sample_spec.rate;
 
@@ -1624,9 +1675,7 @@ int32_t AudioDeviceLinuxPulse::InitPulseAudio() {
   }
 
   // Wait for state change
-  while (!_paStateChanged) {
-    LATE(pa_threaded_mainloop_wait)(_paMainloop);
-  }
+  WaitForPulse(_paMainloop, [this] { return _paStateChanged; });
 
   // Now check to see what final state we reached.
   pa_context_state_t state = LATE(pa_context_get_state)(_paContext);
@@ -1721,8 +1770,12 @@ void AudioDeviceLinuxPulse::WaitForOperationCompletion(
     return;
   }
 
-  while (LATE(pa_operation_get_state)(paOperation) == PA_OPERATION_RUNNING) {
-    LATE(pa_threaded_mainloop_wait)(_paMainloop);
+  if (!WaitForPulse(_paMainloop, [paOperation] {
+        return LATE(pa_operation_get_state)(paOperation) !=
+               PA_OPERATION_RUNNING;
+      })) {
+    RTC_LOG(LS_ERROR) << "PulseAudio did not answer in time";
+    LATE(pa_operation_cancel)(paOperation);
   }
 
   LATE(pa_operation_unref)(paOperation);
@@ -2060,8 +2113,16 @@ bool AudioDeviceLinuxPulse::PlayThreadProcess() {
     RTC_LOG(LS_VERBOSE) << "play stream connected";
 
     // Wait for state change
-    while (LATE(pa_stream_get_state)(_playStream) != PA_STREAM_READY) {
-      LATE(pa_threaded_mainloop_wait)(_paMainloop);
+    WaitForPulse(_paMainloop, [this] {
+      return LATE(pa_stream_get_state)(_playStream) != PA_STREAM_CREATING;
+    });
+    if (LATE(pa_stream_get_state)(_playStream) != PA_STREAM_READY) {
+      RTC_LOG(LS_ERROR) << "play stream did not become ready";
+      PaUnLock();
+      delete[] _playDeviceName;
+      _playDeviceName = nullptr;
+      _playStartEvent.Set();
+      return true;
     }
 
     RTC_LOG(LS_VERBOSE) << "play stream ready";
@@ -2203,8 +2264,17 @@ bool AudioDeviceLinuxPulse::RecThreadProcess() {
     RTC_LOG(LS_VERBOSE) << "connected";
 
     // Wait for state change
-    while (LATE(pa_stream_get_state)(_recStream) != PA_STREAM_READY) {
-      LATE(pa_threaded_mainloop_wait)(_paMainloop);
+    WaitForPulse(_paMainloop, [this] {
+      return LATE(pa_stream_get_state)(_recStream) != PA_STREAM_CREATING;
+    });
+    if (LATE(pa_stream_get_state)(_recStream) != PA_STREAM_READY) {
+      RTC_LOG(LS_ERROR) << "rec stream did not become ready";
+      PaUnLock();
+      delete[] _recDeviceName;
+      _recDeviceName = nullptr;
+      _startRec = false;
+      _recStartEvent.Set();
+      return true;
     }
 
     RTC_LOG(LS_VERBOSE) << "done";

@@ -18,6 +18,7 @@
 
 #include "api/audio/audio_device.h"
 #include "api/audio/audio_device_defines.h"
+#include "api/function_view.h"
 #include "api/sequence_checker.h"
 #include "modules/audio_device/audio_device_buffer.h"
 #include "modules/audio_device/audio_device_generic.h"
@@ -103,6 +104,13 @@ typedef webrtc::adm_linux_pulse::PulseAudioSymbolTable WebRTCPulseSymbolTable;
 WebRTCPulseSymbolTable* GetPulseSymbolTable();
 
 namespace webrtc {
+
+// Waits with the mainloop lock held until `settled` is true, for at most
+// 5 s. A server that stops answering then cannot hold a caller for
+// libpulse's 30 s per request, or for ever on a stream that fails. Returns
+// `settled()`.
+bool WaitForPulse(pa_threaded_mainloop* mainloop,
+                  FunctionView<bool()> settled);
 
 class AudioDeviceLinuxPulse : public AudioDeviceGeneric {
  public:

@@ -33,6 +33,8 @@ namespace webrtc {
 
 constexpr dev_t DEVICE_ID_INVALID = static_cast<dev_t>(0);
 
+uint32_t SpaPixelFormatToDrmFormat(uint32_t spa_format);
+
 class EglDrmDevice {
  public:
   struct EGLStruct {

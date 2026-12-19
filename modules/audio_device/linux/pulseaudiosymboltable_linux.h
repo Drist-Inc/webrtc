@@ -59,6 +59,7 @@ namespace adm_linux_pulse {
   X(pa_context_set_state_callback)         \
   X(pa_context_unref)                      \
   X(pa_cvolume_set)                        \
+  X(pa_operation_cancel)                   \
   X(pa_operation_get_state)                \
   X(pa_operation_unref)                    \
   X(pa_stream_connect_playback)            \

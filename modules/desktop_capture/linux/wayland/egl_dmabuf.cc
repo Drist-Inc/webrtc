@@ -217,7 +217,7 @@ static const std::string FormatEGLError(EGLint err) {
   }
 }
 
-static uint32_t SpaPixelFormatToDrmFormat(uint32_t spa_format) {
+uint32_t SpaPixelFormatToDrmFormat(uint32_t spa_format) {
   switch (spa_format) {
     case SPA_VIDEO_FORMAT_RGBA:
       return DRM_FORMAT_ABGR8888;
