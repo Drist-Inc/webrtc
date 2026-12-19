@@ -179,6 +179,12 @@ AudioEncoder::EncodedInfo AudioEncoderCopyRed::EncodeImpl(
   // Allocate room for RFC 2198 header.
   encoded->SetSize(header_length_bytes);
 
+  const size_t redundant_blocks =
+      (header_length_bytes - kRedLastHeaderLength) / kRedHeaderLength;
+  if (redundant_blocks > 0) {
+    info.redundant.reserve(redundant_blocks + 1);
+  }
+
   // Iterate backwards and append the data.
   size_t header_offset = 0;
   while (it != first) {
@@ -198,7 +204,7 @@ AudioEncoder::EncodedInfo AudioEncoderCopyRed::EncodeImpl(
   // `info` will be implicitly cast to an EncodedInfoLeaf struct, effectively
   // discarding the (empty) vector of redundant information. This is
   // intentional.
-  if (header_length_bytes > kRedHeaderLength) {
+  if (redundant_blocks > 0) {
     info.redundant.push_back(info);
     RTC_DCHECK_EQ(info.speech,
                   info.redundant[info.redundant.size() - 1].speech);
@@ -212,7 +218,7 @@ AudioEncoder::EncodedInfo AudioEncoderCopyRed::EncodeImpl(
       (!full_history_active_ || full_frame)) {
     auto oldest = std::prev(redundant_encodings_.end());
     oldest->first = info;
-    oldest->second.SetData(primary_encoded_);
+    swap(oldest->second, primary_encoded_);
     redundant_encodings_.splice(redundant_encodings_.begin(),
                                 redundant_encodings_, oldest);
   }
