@@ -154,6 +154,34 @@ TEST(PrioritizedPacketQueue, ReturnsEqualPrioPacketsInRoundRobinOrder) {
   EXPECT_EQ(queue.Pop()->SequenceNumber(), 7);
 }
 
+TEST(PrioritizedPacketQueue, AudioPreemptsVideoWithoutChangingStreamOrder) {
+  Timestamp now = Timestamp::Zero();
+  PrioritizedPacketQueue queue(now);
+  for (uint16_t seq = 1; seq <= 4; ++seq) {
+    queue.Push(now, CreatePacket(RtpPacketMediaType::kVideo, seq, /*ssrc=*/10));
+  }
+  EXPECT_EQ(queue.Pop()->SequenceNumber(), 1);
+
+  // The first stream was alone. A second stream joins mid-burst.
+  queue.Push(now, CreatePacket(RtpPacketMediaType::kVideo, 5, /*ssrc=*/20));
+  EXPECT_EQ(queue.Pop()->SequenceNumber(), 2);
+  now += TimeDelta::Millis(10);
+  queue.Push(now, CreatePacket(RtpPacketMediaType::kAudio, 6, /*ssrc=*/30));
+  auto audio = queue.Pop();
+  ASSERT_TRUE(audio);
+  EXPECT_EQ(audio->SequenceNumber(), 6);
+  EXPECT_EQ(audio->time_in_send_queue(), TimeDelta::Zero());
+
+  EXPECT_EQ(queue.Pop()->SequenceNumber(), 5);
+  EXPECT_EQ(queue.Pop()->SequenceNumber(), 3);
+  EXPECT_EQ(queue.Pop()->SequenceNumber(), 4);
+  EXPECT_TRUE(queue.Empty());
+
+  // A lower priority must become active after the queue drains.
+  queue.Push(now, CreatePacket(RtpPacketMediaType::kPadding, 7));
+  EXPECT_EQ(queue.Pop()->SequenceNumber(), 7);
+}
+
 TEST(PrioritizedPacketQueue, ReportsSizeInPackets) {
   PrioritizedPacketQueue queue(/*creation_time=*/Timestamp::Zero());
   EXPECT_EQ(queue.SizeInPackets(), 0);

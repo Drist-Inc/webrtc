@@ -223,17 +223,18 @@ std::unique_ptr<RtpPacketToSend> PrioritizedPacketQueue::Pop() {
   }
 
   RTC_DCHECK_GE(top_active_prio_level_, 0);
-  StreamQueue& stream_queue = *streams_by_prio_[top_active_prio_level_].front();
+  auto& streams = streams_by_prio_[top_active_prio_level_];
+  StreamQueue& stream_queue = *streams.front();
   QueuedPacket packet = stream_queue.DequeuePacket(top_active_prio_level_);
   DequeuePacketInternal(packet);
 
-  // Remove StreamQueue from head of fifo-queue for this prio level, and
-  // and add it to the end if it still has packets.
-  streams_by_prio_[top_active_prio_level_].pop_front();
-  if (stream_queue.HasPacketsAtPrio(top_active_prio_level_)) {
-    streams_by_prio_[top_active_prio_level_].push_back(&stream_queue);
-  } else {
+  // Rotate only when another stream is waiting at this priority.
+  if (!stream_queue.HasPacketsAtPrio(top_active_prio_level_)) {
+    streams.pop_front();
     MaybeUpdateTopPrioLevel();
+  } else if (streams.back() != &stream_queue) {
+    streams.pop_front();
+    streams.push_back(&stream_queue);
   }
 
   return std::move(packet.packet);
@@ -424,20 +425,15 @@ void PrioritizedPacketQueue::MaybeUpdateTopPrioLevel() {
       !streams_by_prio_[top_active_prio_level_].empty()) {
     return;
   }
-  // No stream queues have packets at top_active_prio_level_, find top priority
-  // that is not empty.
-  for (int i = 0; i < kNumPriorityLevels; ++i) {
+  // Purging expired packets can also empty the queue.
+  for (int i = 0; i < kNumPriorityLevels && size_packets_ > 0; ++i) {
     PurgeOldPacketsAtPriorityLevel(i, last_update_time_);
     if (!streams_by_prio_[i].empty()) {
       top_active_prio_level_ = i;
-      break;
+      return;
     }
   }
-  if (size_packets_ == 0) {
-    // There are no packets left to send. Last packet may have been purged. Prio
-    // will change when a new packet is pushed.
-    top_active_prio_level_ = -1;
-  }
+  top_active_prio_level_ = -1;
 }
 
 void PrioritizedPacketQueue::PurgeOldPacketsAtPriorityLevel(int prio_level,
