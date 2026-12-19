@@ -2167,6 +2167,12 @@ void VideoStreamEncoderImpl::MaybePrepareVideoFrame(
     mapped_resolution = encoder_->GetEncoderInfo().mapped_resolution;
   }
 
+  // A synchronous frame must still wait behind earlier asynchronous mappings.
+  if (!mapped_resolution && pending_mapped_frames_.empty()) {
+    MaybeEncodeVideoFrame(video_frame, time_when_posted_us);
+    return;
+  }
+
   pending_mapped_frames_.push_back(
       PreparingFrame{.frame = std::move(video_frame),
                      .can_send = false,
