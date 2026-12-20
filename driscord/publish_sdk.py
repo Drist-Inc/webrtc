@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 import tarfile
@@ -14,6 +15,7 @@ import urllib.request
 import zipfile
 
 ARTIFACT = os.environ.get("DRISCORD_OCI_ARTIFACT_TYPE", "application/vnd.driscord.artifact.v1")
+META_ARTIFACT = os.environ.get("DRISCORD_OCI_META_ARTIFACT_TYPE", "application/vnd.driscord.artifact.meta.v1")
 MANIFEST = "application/vnd.oci.image.manifest.v1+json"
 OUT_NAMES = {
     "linux": "driscord-release",
@@ -101,29 +103,31 @@ def inspect_sdk(sdk: Path, target: str) -> dict:
     return meta
 
 
-def publish(registry: str, tag: str, archive: Path) -> None:
-    def blob(path: Path, media_type: str) -> dict:
-        digest = "sha256:" + sha256(path)
-        with request(f"{registry}/blobs/uploads/", data=b"", method="POST") as response:
-            location = urllib.parse.urljoin(registry + "/", response.headers["Location"])
-        if urllib.parse.urlsplit(location).netloc != urllib.parse.urlsplit(registry).netloc:
-            raise RuntimeError("Registry upload redirected to another host")
-        location += ("&" if "?" in location else "?") + urllib.parse.urlencode({"digest": digest})
-        with path.open("rb") as stream, request(
-            location, data=stream, method="PUT", content_type="application/octet-stream"
-        ):
-            pass
-        return {"mediaType": media_type, "digest": digest, "size": path.stat().st_size}
+def upload_blob(registry: str, path: Path, media_type: str) -> dict:
+    digest = "sha256:" + sha256(path)
+    with request(f"{registry}/blobs/uploads/", data=b"", method="POST") as response:
+        location = urllib.parse.urljoin(registry + "/", response.headers["Location"])
+    if urllib.parse.urlsplit(location).netloc != urllib.parse.urlsplit(registry).netloc:
+        raise RuntimeError("Registry upload redirected to another host")
+    location += ("&" if "?" in location else "?") + urllib.parse.urlencode({"digest": digest})
+    with path.open("rb") as stream, request(
+        location, data=stream, method="PUT", content_type="application/octet-stream"
+    ):
+        pass
+    return {"mediaType": media_type, "digest": digest, "size": path.stat().st_size}
 
-    config = archive.with_suffix(".config.json")
+
+def publish_artifact(registry: str, tag: str, payload: Path, *,
+                     artifact_type: str, layer_media_type: str) -> None:
+    config = payload.with_name(payload.name + ".config.json")
     config.write_text("{}")
     try:
         manifest = {
             "schemaVersion": 2,
             "mediaType": MANIFEST,
-            "artifactType": ARTIFACT,
-            "config": blob(config, "application/vnd.oci.empty.v1+json"),
-            "layers": [blob(archive, "application/vnd.oci.image.layer.v1.tar+gzip")],
+            "artifactType": artifact_type,
+            "config": upload_blob(registry, config, "application/vnd.oci.empty.v1+json"),
+            "layers": [upload_blob(registry, payload, layer_media_type)],
         }
         with request(
             f"{registry}/manifests/{tag}",
@@ -134,6 +138,33 @@ def publish(registry: str, tag: str, archive: Path) -> None:
             pass
     finally:
         config.unlink(missing_ok=True)
+
+
+def publish(registry: str, tag: str, archive: Path) -> None:
+    publish_artifact(
+        registry,
+        tag,
+        archive,
+        artifact_type=ARTIFACT,
+        layer_media_type="application/vnd.oci.image.layer.v1.tar+gzip",
+    )
+
+
+def publish_metadata(registry: str, target: str, revision: str, result: dict) -> str:
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise RuntimeError(f"Invalid SDK revision for metadata tag: {revision!r}")
+    meta_tag = f"webrtc-sdk-rev-{target}-{revision}"
+    with tempfile.TemporaryDirectory(prefix=".meta-sdk-") as tmp_dir:
+        meta_path = Path(tmp_dir) / "meta.json"
+        meta_path.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+        publish_artifact(
+            registry,
+            meta_tag,
+            meta_path,
+            artifact_type=META_ARTIFACT,
+            layer_media_type="application/json",
+        )
+    return meta_tag
 
 
 def inspect_tarball(tarball: Path, target: str) -> dict:
@@ -189,6 +220,8 @@ def main() -> None:
         "size": args.tarball.stat().st_size,
         "entry": entry,
     }
+    meta_tag = publish_metadata(registry, args.target, meta["revision"], result)
+    result["meta_tag"] = meta_tag
     rendered = json.dumps(result, indent=2)
     if args.meta_out:
         args.meta_out.write_text(rendered + "\n")
