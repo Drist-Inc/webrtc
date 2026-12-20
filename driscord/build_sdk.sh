@@ -191,7 +191,7 @@ if [ "$SKIP_SYNC" = 1 ]; then
     check_checkout "$SOURCE_DIR"
     git -C "$SOURCE_DIR" diff --quiet HEAD -- || die "WebRTC checkout has local modifications"
     if [ "$(git -C "$SOURCE_DIR" rev-parse HEAD)" != "$REVISION" ]; then
-        git -C "$SOURCE_DIR" fetch --no-tags "$REPO_ROOT" "$REVISION"
+        git -C "$SOURCE_DIR" -c protocol.file.allow=always fetch --no-tags "$REPO_ROOT" "$REVISION"
         git -C "$SOURCE_DIR" checkout --detach "$REVISION"
     fi
     check_source
@@ -206,10 +206,10 @@ else
     git -C "$DEPOT_TOOLS_DIR" checkout --detach --force "$DEPOT_TOOLS_REVISION"
     export PATH="$DEPOT_TOOLS_DIR:$PATH"
     if [ ! -e "$SOURCE_DIR" ]; then
-        git clone --no-checkout "$REPO_ROOT" "$SOURCE_DIR"
+        git -c protocol.file.allow=always clone --no-checkout "$REPO_ROOT" "$SOURCE_DIR"
     fi
     if ! git -C "$SOURCE_DIR" cat-file -e "$REVISION^{commit}" 2>/dev/null; then
-        git -C "$SOURCE_DIR" fetch --no-tags "$REPO_ROOT" "$REVISION"
+        git -C "$SOURCE_DIR" -c protocol.file.allow=always fetch --no-tags "$REPO_ROOT" "$REVISION"
     fi
     git -C "$SOURCE_DIR" checkout --detach "$REVISION"
     (cd "$CHECKOUT_ROOT" && "$DEPOT_TOOLS_DIR/gclient" config --name=src --unmanaged \
