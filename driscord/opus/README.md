@@ -1,9 +1,10 @@
 # Opus DRED в Driscord
 
-В Linux, Windows, macOS и Android DRED включён по умолчанию. Штатный
-`python3 scripts/ensure_webrtc_sdk.py` подбирает SDK, ключ которого учитывает патчи
-кодера и декодера и файл `BUILD.gn`. При сборке SDK используется Opus 1.6.1
-с моделями из [официального архива Xiph](https://opus-codec.org/release/stable/2026/01/14/libopus-1_6_1.html),
+В Linux, Windows, macOS и Android DRED включён по умолчанию. В Driscord
+`python3 scripts/ensure_webrtc_sdk.py` скачивает закреплённый в
+`third_party/webrtc.json` бинарный SDK из `Drist-Inc/webrtc`. При сборке SDK
+в `driscord/build_sdk.sh` используется Opus 1.6.1 с моделями из
+[официального архива Xiph](https://opus-codec.org/release/stable/2026/01/14/libopus-1_6_1.html),
 который проверяется по SHA-256.
 
 Для сравнительных замеров перезапустите оба клиента с `DRISCORD_OPUS_DRED=0`.

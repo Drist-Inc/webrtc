@@ -5,7 +5,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
+import tarfile
+import tempfile
 import urllib.parse
 import urllib.request
 import zipfile
@@ -133,16 +136,34 @@ def publish(registry: str, tag: str, archive: Path) -> None:
         config.unlink(missing_ok=True)
 
 
+def inspect_tarball(tarball: Path, target: str) -> dict:
+    with tempfile.TemporaryDirectory(prefix=".verify-sdk-") as tmp_dir:
+        tmp = Path(tmp_dir)
+        with tarfile.open(tarball) as packed:
+            packed.extractall(tmp, filter="data")
+        sdk_dir = tmp / "google-webrtc-sdk"
+        if not sdk_dir.is_dir():
+            raise RuntimeError(f"Tarball {tarball} does not contain top-level google-webrtc-sdk/")
+        return inspect_sdk(sdk_dir, target)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", required=True, choices=sorted(OUT_NAMES))
-    parser.add_argument("--sdk-dir", required=True, type=Path)
+    parser.add_argument("--sdk-dir", type=Path, default=None,
+                        help="Optional built SDK directory to cross-check against the tarball")
     parser.add_argument("--tarball", required=True, type=Path)
     parser.add_argument("--registry", default="")
     parser.add_argument("--meta-out", type=Path, default=None)
     args = parser.parse_args()
 
-    meta = inspect_sdk(args.sdk_dir, args.target)
+    meta = inspect_tarball(args.tarball, args.target)
+    if args.sdk_dir is not None:
+        dir_meta = inspect_sdk(args.sdk_dir, args.target)
+        if dir_meta != meta:
+            raise RuntimeError(
+                f"Tarball {args.tarball} contents do not match --sdk-dir {args.sdk_dir}"
+            )
     tarball_digest = sha256(args.tarball)
     tag = f"webrtc-sdk-{args.target}-{tarball_digest}"
 

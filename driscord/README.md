@@ -5,11 +5,15 @@ The next four commits through `d4a3a409f3` import the common, Linux,
 Windows and Android changes from Driscord `df22ef0a`. They include stereo RED, Opus
 DRED, VP8 buffer reuse, desktop capture and platform build fixes.
 
-Driscord pins a full commit in `third_party/google_webrtc_revision.txt`.
-Use its `scripts/build_google_webrtc.sh` for the SDK. It handles depot_tools,
-the Opus 1.6.1 build and two platform patches for Chromium's separate
-`src/build` repository. Keep DEPS and the nested checkouts in sync when rolling
-upstream. Promote a new pin only on the integration branch after comparison.
+This repository builds and packages prebuilt binary WebRTC SDKs for
+`Drist-Inc/driscord-client` via `driscord/build_sdk.sh` (set
+`DRISCORD_WEBRTC_TARGET=linux|windows|mac|android` and optionally
+`DRISCORD_WEBRTC_TARBALL=<path>`) and verifies/publishes them via
+`driscord/publish_sdk.py`. It handles depot_tools, the Opus 1.6.1
+build (`driscord/opus/BUILD.gn`) and two platform patches for Chromium's
+separate `src/build` repository (`driscord/patches/`). Driscord pins the
+published binary SDK SHA-256 digests in `third_party/webrtc.json`. Keep DEPS
+and nested checkouts in sync when rolling upstream.
 
 ## RED packetization benchmark
 
