@@ -187,11 +187,29 @@ if [ -e "$SOURCE_DIR/build/.git" ]; then
     git -C "$SOURCE_DIR/build" diff --quiet HEAD -- || die "Chromium build has local modifications"
 fi
 
+fetch_revision() {
+    if git -C "$SOURCE_DIR" cat-file -e "$REVISION^{commit}" 2>/dev/null; then
+        return 0
+    fi
+    if [ -n "${GITHUB_SERVER_URL:-}" ] && [ -n "${GITHUB_REPOSITORY:-}" ] && [ -n "${DRISCORD_GIT_TOKEN:-}" ]; then
+        local auth remote
+        auth="Authorization: basic $(printf 'x-access-token:%s' "$DRISCORD_GIT_TOKEN" | base64 -w0)"
+        remote="${GITHUB_SERVER_URL%/}/${GITHUB_REPOSITORY}.git"
+        git -C "$SOURCE_DIR" -c http.extraheader="$auth" fetch --no-tags "$remote" "$REVISION" \
+            || git -C "$SOURCE_DIR" -c http.extraheader="$auth" fetch --no-tags "$remote" "${GITHUB_REF:-main}"
+        return 0
+    fi
+    if [ -f "$REPO_ROOT/.git/shallow" ]; then
+        die "local repo $REPO_ROOT is shallow; pass GITHUB_SERVER_URL/GITHUB_REPOSITORY/DRISCORD_GIT_TOKEN or unshallow $REPO_ROOT"
+    fi
+    git -C "$SOURCE_DIR" -c protocol.file.allow=always fetch --no-tags "$REPO_ROOT" "$REVISION"
+}
+
 if [ "$SKIP_SYNC" = 1 ]; then
     check_checkout "$SOURCE_DIR"
     git -C "$SOURCE_DIR" diff --quiet HEAD -- || die "WebRTC checkout has local modifications"
     if [ "$(git -C "$SOURCE_DIR" rev-parse HEAD)" != "$REVISION" ]; then
-        git -C "$SOURCE_DIR" -c protocol.file.allow=always fetch --no-tags "$REPO_ROOT" "$REVISION"
+        fetch_revision
         git -C "$SOURCE_DIR" checkout --detach "$REVISION"
     fi
     check_source
@@ -208,9 +226,7 @@ else
     if [ ! -e "$SOURCE_DIR" ]; then
         git -c protocol.file.allow=always clone --no-checkout "$REPO_ROOT" "$SOURCE_DIR"
     fi
-    if ! git -C "$SOURCE_DIR" cat-file -e "$REVISION^{commit}" 2>/dev/null; then
-        git -C "$SOURCE_DIR" -c protocol.file.allow=always fetch --no-tags "$REPO_ROOT" "$REVISION"
-    fi
+    fetch_revision
     git -C "$SOURCE_DIR" checkout --detach "$REVISION"
     (cd "$CHECKOUT_ROOT" && "$DEPOT_TOOLS_DIR/gclient" config --name=src --unmanaged \
         --custom-var=checkout_configuration=small "$REPO_ROOT")
