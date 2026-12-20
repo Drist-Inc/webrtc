@@ -1,0 +1,12 @@
+diff --git a/config/win/BUILD.gn b/config/win/BUILD.gn
+--- a/config/win/BUILD.gn
++++ b/config/win/BUILD.gn
+@@ -307,6 +307,7 @@
+ config("winver") {
+   defines = [
+-    "NTDDI_VERSION=NTDDI_WIN11_BR",
++    # Match the packaged Windows 10.0.26100.0 SDK in Driscord's MSVC sysroot.
++    "NTDDI_VERSION=NTDDI_WIN11_GE",
+
+     # We can't say `=_WIN32_WINNT_WIN10` here because some files do
+     # `#if WINVER < 0x0600` without including windows.h before,

@@ -1,0 +1,15 @@
+diff --git a/config/android/config.gni b/config/android/config.gni
+--- a/config/android/config.gni
++++ b/config/android/config.gni
+@@ -150,7 +150,10 @@ if (is_android) {
+     }
+   }
+
+-  android_ndk_root = "//third_party/android_toolchain/ndk"
++  declare_args() {
++    # Match the application and Qt kit's NDK C++ ABI.
++    android_ndk_root = "//third_party/android_toolchain/ndk"
++  }
+
+   public_android_sdk_root = "//third_party/android_sdk/public"
+   public_android_sdk_platform_version = "37.2"

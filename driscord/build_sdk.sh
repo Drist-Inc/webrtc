@@ -1,0 +1,441 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+DRISCORD_DIR="$REPO_ROOT/driscord"
+
+die() {
+    echo "ERROR: $*" >&2
+    exit 1
+}
+
+export LC_ALL=C
+export DEPOT_TOOLS_UPDATE=0
+shopt -s nullglob
+
+TARGET="${DRISCORD_WEBRTC_TARGET:-linux}"
+PATCH_ROOT="$DRISCORD_DIR/patches"
+OPUS_BUILD_GN="$DRISCORD_DIR/opus/BUILD.gn"
+DEPOT_TOOLS_REVISION="$(tr -d '[:space:]' < "$DRISCORD_DIR/depot_tools_revision.txt")"
+REVISION="${DRISCORD_WEBRTC_REVISION:-$(git -C "$REPO_ROOT" rev-parse HEAD)}"
+[[ "$REVISION" =~ ^[a-f0-9]{40}$ ]] || die "expected a full 40-char WebRTC commit, got '$REVISION'"
+
+WEBRTC_BUILD_PATCHES=("$PATCH_ROOT"/common/build/*.patch "$PATCH_ROOT"/"$TARGET"/build/*.patch)
+DEPOT_TOOLS_DIR="${DRISCORD_DEPOT_TOOLS_DIR:-$REPO_ROOT/.cache/depot_tools}"
+CHECKOUT_ROOT="${DRISCORD_WEBRTC_CHECKOUT_ROOT:-$REPO_ROOT/.cache/webrtc-checkout}"
+SOURCE_DIR="$CHECKOUT_ROOT/src"
+
+check_checkout() {
+    local dir="$1"
+    [ -e "$dir/.git" ] && [ "$(git -C "$dir" rev-parse --show-toplevel)" = "$(cd "$dir" && pwd -P)" ] \
+        || die "expected a standalone Git checkout at $dir"
+}
+
+check_source() {
+    check_checkout "$SOURCE_DIR"
+    local actual
+    actual="$(git -C "$SOURCE_DIR" rev-parse HEAD)"
+    [ "$actual" = "$REVISION" ] || die "expected WebRTC fork $REVISION, got $actual"
+    git -C "$SOURCE_DIR" diff --quiet HEAD -- || die "WebRTC checkout has local modifications"
+    check_checkout "$SOURCE_DIR/build"
+    local build_revision
+    build_revision="$(sed -nE 's|.*chromium/src/build@([0-9a-f]{40}).*|\1|p' "$SOURCE_DIR/DEPS")"
+    [ "$build_revision" = "$(git -C "$SOURCE_DIR/build" rev-parse HEAD)" ] \
+        || die "Chromium build checkout does not match fork DEPS ($build_revision)"
+}
+
+export CCACHE_BASEDIR="$CHECKOUT_ROOT" CCACHE_NOHASHDIR=1
+command -v ccache >/dev/null || die "ccache is required"
+
+case "$TARGET" in
+linux)
+    OUT_DIR="${DRISCORD_WEBRTC_OUT_DIR:-$SOURCE_DIR/out/driscord-release}"
+    SDK_ROOT="${DRISCORD_WEBRTC_SDK_ROOT:-$REPO_ROOT/.cache/webrtc-sdk-linux}"
+    GCLIENT_TARGET_OS=""
+    GN_TARGET_ARGS='rtc_use_pipewire=true
+rtc_use_x11=true'
+    OUT_NAME="driscord-release"
+    ARCHIVE_NAME="libwebrtc.a"
+    BUILTINS_NAME=""
+    ;;
+windows)
+    OUT_DIR="${DRISCORD_WEBRTC_OUT_DIR:-$SOURCE_DIR/out/driscord-release-win}"
+    SDK_ROOT="${DRISCORD_WEBRTC_SDK_ROOT:-$REPO_ROOT/.cache/webrtc-sdk-windows}"
+    MSVC_SYSROOT="${DRISCORD_MSVC_SYSROOT:?the windows target needs DRISCORD_MSVC_SYSROOT}"
+    MSVC_SYSROOT="$(cd "$MSVC_SYSROOT" && pwd)"
+    for probe in "VC/Tools/MSVC" "Windows Kits/10/bin/SetEnv.x64.json"; do
+        [ -e "$MSVC_SYSROOT/$probe" ] \
+            || die "$MSVC_SYSROOT is not a packaged MSVC sysroot: $probe is missing"
+    done
+    GCLIENT_TARGET_OS="win"
+    GN_TARGET_ARGS='target_os="win"
+target_cpu="x64"'
+    OUT_NAME="driscord-release-win"
+    ARCHIVE_NAME="webrtc.lib"
+    BUILTINS_NAME="windows/clang_rt.builtins-x86_64.lib"
+    ;;
+mac)
+    OUT_DIR="${DRISCORD_WEBRTC_OUT_DIR:-$SOURCE_DIR/out/driscord-release-mac}"
+    SDK_ROOT="${DRISCORD_WEBRTC_SDK_ROOT:-$REPO_ROOT/.cache/webrtc-sdk-mac}"
+    MACOS_SDK="${DRISCORD_MACOS_SDK:?the mac target needs DRISCORD_MACOS_SDK}"
+    MACOS_SDK="$(cd "$MACOS_SDK" && pwd)"
+    for probe in "SDKSettings.json" \
+        "System/Library/Frameworks/ScreenCaptureKit.framework"; do
+        [ -e "$MACOS_SDK/$probe" ] \
+            || die "$MACOS_SDK is not a macOS SDK: $probe is missing"
+    done
+    MACOS_SDK_VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["Version"])' \
+        "$MACOS_SDK/SDKSettings.json")"
+    MACOS_SDK_BUILD="$(python3 -c 'import plistlib,sys
+try:
+    with open(sys.argv[1], "rb") as f:
+        print(plistlib.load(f)["ProductBuildVersion"])
+except OSError:
+    print("")' "$MACOS_SDK/System/Library/CoreServices/SystemVersion.plist")"
+    case "$MACOS_SDK_VERSION" in
+    1[0-4].* | [0-9].*)
+        die "macOS SDK $MACOS_SDK_VERSION is too old; modules/desktop_capture needs 15 or newer"
+        ;;
+    esac
+    GCLIENT_TARGET_OS="mac"
+    GN_TARGET_ARGS="target_os=\"mac\"
+target_cpu=\"arm64\"
+mac_sdk_official_version=\"$MACOS_SDK_VERSION\"
+mac_sdk_official_build_version=\"$MACOS_SDK_BUILD\""
+    OUT_NAME="driscord-release-mac"
+    ARCHIVE_NAME="libwebrtc.a"
+    BUILTINS_NAME="darwin/libclang_rt.osx.a"
+    ;;
+android)
+    OUT_DIR="${DRISCORD_WEBRTC_OUT_DIR:-$SOURCE_DIR/out/driscord-release-android}"
+    SDK_ROOT="${DRISCORD_WEBRTC_SDK_ROOT:-$REPO_ROOT/.cache/webrtc-sdk-android}"
+    ANDROID_NDK="${ANDROID_NDK_ROOT:?the android target needs ANDROID_NDK_ROOT (NDK 27.2.12479018)}"
+    ANDROID_NDK="$(cd "$ANDROID_NDK" && pwd)"
+    [ -f "$ANDROID_NDK/source.properties" ] || die "Android NDK source.properties is missing"
+    ANDROID_NDK_REVISION="$(sed -n 's/^Pkg.Revision[[:space:]]*=[[:space:]]*//p' \
+        "$ANDROID_NDK/source.properties" | tr -d '\r[:space:]')"
+    [ "$ANDROID_NDK_REVISION" = 27.2.12479018 ] \
+        || die "Android NDK 27.2.12479018 is required to match the Qt kit; got $ANDROID_NDK_REVISION"
+    GCLIENT_TARGET_OS="android"
+    GN_TARGET_ARGS="target_os=\"android\"
+target_cpu=\"arm64\"
+android_ndk_root=\"$ANDROID_NDK\"
+default_min_sdk_version=28
+android_ndk_api_level=28
+android_static_analysis=\"off\"
+rtc_use_x11=false
+rtc_use_pipewire=false
+rtc_enable_android_aaudio=false
+rtc_use_h264=true
+rtc_include_dav1d_in_internal_decoder_factory=true"
+    OUT_NAME="driscord-release-android"
+    ARCHIVE_NAME="libwebrtc.a"
+    BUILTINS_NAME="linux/libclang_rt.builtins-aarch64-android.a"
+    ;;
+*)
+    die "DRISCORD_WEBRTC_TARGET must be 'linux', 'windows', 'mac' or 'android', got '$TARGET'"
+    ;;
+esac
+
+GCLIENT_JOBS="${DRISCORD_GCLIENT_JOBS:-8}"
+GCLIENT_SYNC_ARGS=()
+if [ "$TARGET" = android ]; then
+    GCLIENT_SYNC_ARGS=(--no-history --shallow)
+fi
+SKIP_SYNC="${DRISCORD_WEBRTC_SKIP_SYNC:-0}"
+NINJA_JOBS="${DRISCORD_NINJA_JOBS:-}"
+
+mkdir -p "$CHECKOUT_ROOT"
+exec 9>"$CHECKOUT_ROOT.driscord-build.lock"
+flock 9
+
+OPUS_DIR="$SOURCE_DIR/third_party/opus"
+OPUS_STOCK="$CHECKOUT_ROOT/.driscord-opus-stock"
+OPUS_STAGING="$CHECKOUT_ROOT/.driscord-opus-staging"
+restore_opus() {
+    if [[ -d "$OPUS_STOCK" ]]; then
+        rm -rf "$OPUS_DIR"
+        mv "$OPUS_STOCK" "$OPUS_DIR"
+    fi
+    rm -rf "$OPUS_STAGING"
+}
+restore_opus
+
+APPLIED_BUILD_PATCH_DIR="$CHECKOUT_ROOT/.driscord-applied-build-patches"
+if [ -e "$SOURCE_DIR/build/.git" ]; then
+    check_checkout "$SOURCE_DIR/build"
+    git -C "$SOURCE_DIR/build" update-index -q --refresh || true
+    if [ -d "$APPLIED_BUILD_PATCH_DIR" ]; then
+        STAMPED_BUILD_PATCHES=("$APPLIED_BUILD_PATCH_DIR"/*.patch)
+        for ((patch_index = ${#STAMPED_BUILD_PATCHES[@]} - 1; patch_index >= 0; --patch_index)); do
+            patch="${STAMPED_BUILD_PATCHES[$patch_index]}"
+            if git -C "$SOURCE_DIR/build" apply --reverse --index --check "$patch" 2>/dev/null; then
+                git -C "$SOURCE_DIR/build" apply --reverse --index "$patch"
+            elif ! git -C "$SOURCE_DIR/build" apply --index --check "$patch" 2>/dev/null; then
+                die "nested build checkout has local modifications conflicting with $(basename "$patch")"
+            fi
+        done
+        rm -rf "$APPLIED_BUILD_PATCH_DIR"
+    fi
+    ALL_BUILD_PATCHES=("$PATCH_ROOT"/*/build/*.patch)
+    for ((patch_index = ${#ALL_BUILD_PATCHES[@]} - 1; patch_index >= 0; --patch_index)); do
+        patch="${ALL_BUILD_PATCHES[$patch_index]}"
+        if git -C "$SOURCE_DIR/build" apply --reverse --index --check "$patch" 2>/dev/null; then
+            git -C "$SOURCE_DIR/build" apply --reverse --index "$patch"
+        fi
+    done
+    git -C "$SOURCE_DIR/build" diff --quiet HEAD -- || die "Chromium build has local modifications"
+fi
+
+if [ "$SKIP_SYNC" = 1 ]; then
+    check_checkout "$SOURCE_DIR"
+    git -C "$SOURCE_DIR" diff --quiet HEAD -- || die "WebRTC checkout has local modifications"
+    if [ "$(git -C "$SOURCE_DIR" rev-parse HEAD)" != "$REVISION" ]; then
+        git -C "$SOURCE_DIR" fetch --no-tags "$REPO_ROOT" "$REVISION"
+        git -C "$SOURCE_DIR" checkout --detach "$REVISION"
+    fi
+    check_source
+else
+    if [ ! -x "$DEPOT_TOOLS_DIR/gclient" ]; then
+        git clone --no-checkout --filter=blob:none \
+            https://chromium.googlesource.com/chromium/tools/depot_tools.git "$DEPOT_TOOLS_DIR"
+    fi
+    if ! git -C "$DEPOT_TOOLS_DIR" cat-file -e "$DEPOT_TOOLS_REVISION^{commit}" 2>/dev/null; then
+        git -C "$DEPOT_TOOLS_DIR" fetch --depth=1 origin "$DEPOT_TOOLS_REVISION"
+    fi
+    git -C "$DEPOT_TOOLS_DIR" checkout --detach --force "$DEPOT_TOOLS_REVISION"
+    export PATH="$DEPOT_TOOLS_DIR:$PATH"
+    if [ ! -e "$SOURCE_DIR" ]; then
+        git clone --no-checkout "$REPO_ROOT" "$SOURCE_DIR"
+    fi
+    if ! git -C "$SOURCE_DIR" cat-file -e "$REVISION^{commit}" 2>/dev/null; then
+        git -C "$SOURCE_DIR" fetch --no-tags "$REPO_ROOT" "$REVISION"
+    fi
+    git -C "$SOURCE_DIR" checkout --detach "$REVISION"
+    (cd "$CHECKOUT_ROOT" && "$DEPOT_TOOLS_DIR/gclient" config --name=src --unmanaged \
+        --custom-var=checkout_configuration=small "$REPO_ROOT")
+    if [ -n "$GCLIENT_TARGET_OS" ]; then
+        printf 'target_os = ["%s"]\n' "$GCLIENT_TARGET_OS" >> "$CHECKOUT_ROOT/.gclient"
+    fi
+    if [ "$TARGET" = android ]; then
+        python3 - "$CHECKOUT_ROOT/.gclient" <<'EOF'
+from pathlib import Path
+import re
+import sys
+
+path = Path(sys.argv[1])
+contents, changed = re.subn(r'("custom_deps"\s*:\s*)\{\s*\}',
+                          r'\1{"src/third_party/rust-toolchain": None}',
+                          path.read_text(), count=1)
+if changed != 1:
+    raise SystemExit("Unexpected gclient custom_deps format")
+path.write_text(contents)
+EOF
+    fi
+    (cd "$CHECKOUT_ROOT" && "$DEPOT_TOOLS_DIR/gclient" sync --nohooks \
+        "${GCLIENT_SYNC_ARGS[@]}" -j"$GCLIENT_JOBS")
+    check_source
+fi
+
+for patch in "${WEBRTC_BUILD_PATCHES[@]}"; do
+    if ! git -C "$SOURCE_DIR/build" apply --index --check "$patch" 2>/dev/null; then
+        die "cannot safely apply nested build patch $(basename "$patch")"
+    fi
+done
+rm -rf "$APPLIED_BUILD_PATCH_DIR"
+if ((${#WEBRTC_BUILD_PATCHES[@]} > 0)); then
+    mkdir -p "$APPLIED_BUILD_PATCH_DIR"
+    patch_ordinal=0
+    for patch in "${WEBRTC_BUILD_PATCHES[@]}"; do
+        git -C "$SOURCE_DIR/build" apply --index "$patch"
+        patch_ordinal=$((patch_ordinal + 1))
+        cp "$patch" "$APPLIED_BUILD_PATCH_DIR/$(printf '%03d-%s' "$patch_ordinal" "$(basename "$patch")")"
+    done
+fi
+
+opus_archive="$CHECKOUT_ROOT/opus-1.6.1.tar.gz"
+opus_sha=6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1
+opus_url=https://downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz
+opus_checksum() {
+    printf '%s  %s\n' "$opus_sha" "$1" | sha256sum --check --status
+}
+trap restore_opus EXIT
+mkdir -p "$OPUS_STAGING/src"
+if ! opus_checksum "$opus_archive" 2>/dev/null; then
+    if [[ -n "${CI_FETCH_URL:-}" ]]; then
+        opus_url="${CI_FETCH_URL%/}/${opus_url#https://}"
+    fi
+    curl -fsSL --retry 2 "$opus_url" -o "$OPUS_STAGING/opus.tar.gz"
+    opus_checksum "$OPUS_STAGING/opus.tar.gz" || die "Opus source checksum mismatch"
+    mv "$OPUS_STAGING/opus.tar.gz" "$opus_archive"
+fi
+tar -xzf "$opus_archive" -C "$OPUS_STAGING/src" --strip-components=1
+cp "$OPUS_BUILD_GN" "$OPUS_STAGING/BUILD.gn"
+mv "$OPUS_DIR" "$OPUS_STOCK"
+mv "$OPUS_STAGING" "$OPUS_DIR"
+
+python3 "$SOURCE_DIR/build/util/lastchange.py" \
+    -o "$SOURCE_DIR/build/util/LASTCHANGE"
+
+if [ "$TARGET" = windows ]; then
+    python3 - "$SOURCE_DIR" "$MSVC_SYSROOT" <<'EOF'
+import json
+import sys
+
+source_dir, sysroot = sys.argv[1:3]
+sys.path.insert(0, source_dir + "/build")
+import vs_toolchain
+
+with open(source_dir + "/build/win_toolchain.json", "w") as f:
+    json.dump(
+        {
+            "path": sysroot,
+            "version": vs_toolchain.GetVisualStudioVersion(),
+            "win_sdk": sysroot + "/Windows Kits/10",
+            "wdk": "",
+            "runtime_dirs": [],
+        },
+        f,
+    )
+EOF
+fi
+
+if [ "$TARGET" = mac ]; then
+    export FORCE_MAC_TOOLCHAIN=1
+    XCODE_STUB="$SOURCE_DIR/build/mac_files/xcode_binaries/Contents"
+    mkdir -p "$XCODE_STUB"
+    cat > "$XCODE_STUB/version.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleShortVersionString</key>
+	<string>27.2</string>
+	<key>ProductBuildVersion</key>
+	<string>18C55</string>
+</dict>
+</plist>
+EOF
+    SDK_LINK_DIR="$XCODE_STUB/Developer/Platforms/MacOSX.platform/Developer/SDKs"
+    mkdir -p "$SDK_LINK_DIR"
+    rm -f "$SDK_LINK_DIR/MacOSX$MACOS_SDK_VERSION.sdk"
+    ln -s "$MACOS_SDK" "$SDK_LINK_DIR/MacOSX$MACOS_SDK_VERSION.sdk"
+fi
+
+GN_ARGS=$(cat <<'EOF'
+is_debug=false
+is_component_build=false
+rtc_include_tests=false
+rtc_build_examples=false
+rtc_build_tools=false
+rtc_enable_protobuf=false
+treat_warnings_as_errors=false
+use_custom_libcxx=false
+use_sysroot=false
+symbol_level=0
+proprietary_codecs=true
+ffmpeg_branding="Chrome"
+rtc_use_h265=false
+rtc_rust=false
+enable_rust=false
+cc_wrapper="ccache"
+EOF
+)
+
+if [ -n "$GN_TARGET_ARGS" ]; then
+    GN_ARGS="$GN_ARGS
+$GN_TARGET_ARGS"
+fi
+
+echo "==> Generating GN build ($TARGET @ $REVISION)..."
+"$SOURCE_DIR/buildtools/linux64/gn" gen "$OUT_DIR" \
+    --root="$SOURCE_DIR" --args="$GN_ARGS"
+
+BUILD_TARGETS=(webrtc)
+if [ "$TARGET" = android ]; then
+    BUILD_TARGETS=(webrtc sdk/android:libwebrtc)
+fi
+
+"$SOURCE_DIR/third_party/ninja/ninja" -C "$OUT_DIR" -t commands "${BUILD_TARGETS[@]}" | python3 -c '
+import re
+import sys
+
+compiler = re.compile(r"\bclang(?:\+\+|-cl)?(?=\s)")
+source = re.compile(r"""\s(?:-c|/c)\s+"?[^"\s]+\.(?:c|cc|cpp|cxx|m|mm)"?(?=\s|$)""")
+count = 0
+for command in sys.stdin:
+    if compiler.search(command) and source.search(command):
+        count += 1
+        if not re.search(r"(?:^|\s)ccache\s", command):
+            raise SystemExit("GN generated a compiler invocation without ccache")
+if not count:
+    raise SystemExit("No compiler commands found in the generated WebRTC build")
+print(f"Verified ccache in {count} WebRTC compiler commands")
+'
+
+echo "==> Building ${BUILD_TARGETS[*]}..."
+"$SOURCE_DIR/third_party/ninja/ninja" -C "$OUT_DIR" \
+    ${NINJA_JOBS:+-j"$NINJA_JOBS"} "${BUILD_TARGETS[@]}"
+
+ARCHIVE="$OUT_DIR/obj/$ARCHIVE_NAME"
+[ -f "$ARCHIVE" ] || die "GN completed but $ARCHIVE was not produced"
+if [ "$TARGET" = android ]; then
+    cp "$OUT_DIR/lib.java/sdk/android/libwebrtc.jar" "$OUT_DIR/libwebrtc.jar"
+fi
+
+SDK_STAGING="$SDK_ROOT.staging"
+rm -rf "$SDK_STAGING"
+mkdir -p "$SDK_STAGING/src"
+(
+    cd "$SOURCE_DIR"
+    find . -path ./out -prune -o -type f \
+        \( -name '*.h' -o -name '*.hpp' -o -name '*.inc' \
+        -o -name '*.inl' -o -name '*.def' \) -print0 \
+        | tar --null --files-from=- -cf - \
+        | tar -xf - -C "$SDK_STAGING/src"
+)
+
+OUT_REL="out/$OUT_NAME"
+mkdir -p "$SDK_STAGING/src/$OUT_REL/obj"
+(
+    cd "$OUT_DIR"
+    find gen -type f \
+        \( -name '*.h' -o -name '*.hpp' -o -name '*.inc' \
+        -o -name '*.inl' -o -name '*.def' \) -print0 \
+        | tar --null --files-from=- -cf -
+) | tar -xf - -C "$SDK_STAGING/src/$OUT_REL"
+
+cp "$ARCHIVE" "$SDK_STAGING/src/$OUT_REL/obj/$ARCHIVE_NAME"
+if [ "$TARGET" = android ]; then
+    cp "$OUT_DIR/lib.java/sdk/android/libwebrtc.jar" "$SDK_STAGING/src/$OUT_REL/libwebrtc.jar"
+fi
+cp "$OUT_DIR/args.gn" "$SDK_STAGING/src/$OUT_REL/args.gn"
+
+printf '%s\n' "$REVISION" > "$SDK_STAGING/src/$OUT_REL/driscord-sdk-revision"
+(cd "$SDK_STAGING/src/$OUT_REL/obj" && sha256sum "$ARCHIVE_NAME") \
+    > "$SDK_STAGING/src/$OUT_REL/driscord-sdk.sha256"
+if [ "$TARGET" = android ]; then
+    (cd "$SDK_STAGING/src/$OUT_REL" && sha256sum libwebrtc.jar) \
+        >> "$SDK_STAGING/src/$OUT_REL/driscord-sdk.sha256"
+fi
+if [ -n "$BUILTINS_NAME" ]; then
+    BUILTINS="$(echo "$SOURCE_DIR"/third_party/llvm-build/Release+Asserts/lib/clang/*/lib/"$BUILTINS_NAME")"
+    [ -f "$BUILTINS" ] || die "$(basename "$BUILTINS_NAME") not found in the checkout"
+    cp "$BUILTINS" "$SDK_STAGING/src/$OUT_REL/obj/$(basename "$BUILTINS_NAME")"
+    (cd "$SDK_STAGING/src/$OUT_REL/obj" && sha256sum "$(basename "$BUILTINS_NAME")") \
+        >> "$SDK_STAGING/src/$OUT_REL/driscord-sdk.sha256"
+fi
+
+rm -rf "$SDK_ROOT"
+mv "$SDK_STAGING" "$SDK_ROOT"
+echo "==> WebRTC binary SDK ready: $SDK_ROOT"
+
+if [ -n "${DRISCORD_WEBRTC_TARBALL:-}" ]; then
+    mkdir -p "$(dirname "$DRISCORD_WEBRTC_TARBALL")"
+    TARBALL="$(cd "$(dirname "$DRISCORD_WEBRTC_TARBALL")" && pwd)/$(basename "$DRISCORD_WEBRTC_TARBALL")"
+    tar -C "$(dirname "$SDK_ROOT")" \
+        --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
+        --transform "s|^$(basename "$SDK_ROOT")|google-webrtc-sdk|" \
+        -cf - "$(basename "$SDK_ROOT")" | gzip -n -1 > "$TARBALL"
+    echo "==> $TARBALL $(sha256sum "$TARBALL" | cut -d' ' -f1) $(stat -c %s "$TARBALL") bytes"
+fi
