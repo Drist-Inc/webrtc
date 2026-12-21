@@ -364,6 +364,8 @@ std::span<uint8_t> RtpPacket::AllocateRawExtension(RtpHeaderExtensionId id,
   // All checks passed, write down the extension headers.
   if (extensions_size_ == 0) {
     RTC_DCHECK_EQ(payload_offset_, kFixedHeaderSize + (num_csrc * 4));
+    // Senders commonly reserve three timing extensions plus an audio level.
+    extension_entries_.reserve(4);
     WriteAt(0, data()[0] | 0x10);  // Set extension bit.
     ByteWriter<uint16_t>::WriteBigEndian(WriteAt(extensions_offset - 4),
                                          profile_id);

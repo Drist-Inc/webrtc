@@ -10,7 +10,6 @@
 
 #include "modules/rtp_rtcp/source/rtp_sender_egress.h"
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -39,7 +38,6 @@
 #include "modules/rtp_rtcp/source/rtp_sequence_number_map.h"
 #include "rtc_base/bitrate_tracker.h"
 #include "rtc_base/checks.h"
-#include "rtc_base/copy_on_write_buffer.h"
 #include "rtc_base/logging.h"
 #include "rtc_base/task_utils/repeating_task.h"
 
@@ -199,18 +197,11 @@ void RtpSenderEgress::SendPacket(std::unique_ptr<RtpPacketToSend> packet,
     }
     if (packet->is_red()) {
       RtpPacketToSend unpacked_packet(*packet);
-
-      const CopyOnWriteBuffer buffer = packet->Buffer();
-      // Grab media payload type from RED header.
-      const size_t headers_size = packet->headers_size();
-      unpacked_packet.SetPayloadType(buffer[headers_size]);
-
-      // Copy the media payload into the unpacked buffer.
-      uint8_t* payload_buffer =
-          unpacked_packet.SetPayloadSize(packet->payload_size() - 1);
-      std::copy(&packet->payload()[0] + 1,
-                &packet->payload()[0] + packet->payload_size(), payload_buffer);
-
+      // Replace the payload first so copy-on-write only copies the RTP header.
+      const auto red_payload = packet->payload();
+      RTC_CHECK(!red_payload.empty());
+      unpacked_packet.SetPayload(red_payload.subspan(1));
+      unpacked_packet.SetPayloadType(red_payload.front());
       fec_generator_->AddPacketAndGenerateFec(unpacked_packet);
     } else {
       // If not RED encapsulated - we can just insert packet directly.

@@ -91,18 +91,6 @@ constexpr TimeDelta kWarningLogInterval = TimeDelta::Seconds(10);
 // `frame_chain_fdiff` in the dependency descriptor specification.
 constexpr int kMaxChainDiff = (1 << 8) - 1;
 
-void BuildRedPayload(const RtpPacketToSend& media_packet,
-                     RtpPacketToSend* red_packet) {
-  uint8_t* red_payload = red_packet->AllocatePayload(
-      kRedForFecHeaderLength + media_packet.payload_size());
-  RTC_DCHECK(red_payload);
-  red_payload[0] = media_packet.PayloadType();
-
-  auto media_payload = media_packet.payload();
-  memcpy(&red_payload[kRedForFecHeaderLength], media_payload.data(),
-         media_payload.size());
-}
-
 bool MinimizeDescriptor(RTPVideoHeader* video_header) {
   if (auto* vp8 =
           std::get_if<RTPVideoHeaderVP8>(&video_header->video_type_header)) {
@@ -839,8 +827,20 @@ bool RTPSenderVideo::SendVideoFrame(int payload_type,
     return false;
   }
 
+  // Release unused templates before payload writes detach shared buffers.
+  if (num_packets > 1) {
+    single_packet.reset();
+  } else {
+    first_packet.reset();
+    last_packet.reset();
+  }
+  if (num_packets < 3) {
+    middle_packet.reset();
+  }
+
   bool first_frame = first_frame_sent_();
   std::vector<std::unique_ptr<RtpPacketToSend>> rtp_packets;
+  rtp_packets.reserve(num_packets);
   for (size_t i = 0; i < num_packets; ++i) {
     std::unique_ptr<RtpPacketToSend> packet;
     int expected_payload_capacity;
@@ -858,7 +858,9 @@ bool RTPSenderVideo::SendVideoFrame(int payload_type,
       expected_payload_capacity =
           limits.max_payload_len - limits.last_packet_reduction_len;
     } else {
-      packet = std::make_unique<RtpPacketToSend>(*middle_packet);
+      packet = i == num_packets - 2
+                   ? std::move(middle_packet)
+                   : std::make_unique<RtpPacketToSend>(*middle_packet);
       expected_payload_capacity = limits.max_payload_len;
     }
 
@@ -908,21 +910,16 @@ bool RTPSenderVideo::SendVideoFrame(int payload_type,
     packet->set_fec_protect_packet(use_fec);
 
     if (red_enabled()) {
-      // TODO(sprang): Consider packetizing directly into packets with the RED
-      // header already in place, to avoid this copy.
-      std::unique_ptr<RtpPacketToSend> red_packet(new RtpPacketToSend(*packet));
-      BuildRedPayload(*packet, red_packet.get());
-      red_packet->SetPayloadType(*red_payload_type_);
-      red_packet->set_is_red(true);
-
-      // Append `red_packet` instead of `packet` to output.
-      red_packet->set_packet_type(RtpPacketMediaType::kVideo);
-      red_packet->set_allow_retransmission(packet->allow_retransmission());
-      rtp_packets.emplace_back(std::move(red_packet));
-    } else {
-      packet->set_packet_type(RtpPacketMediaType::kVideo);
-      rtp_packets.emplace_back(std::move(packet));
+      const size_t payload_size = packet->payload_size();
+      uint8_t* red_payload =
+          packet->SetPayloadSize(payload_size + kRedForFecHeaderLength);
+      memmove(red_payload + kRedForFecHeaderLength, red_payload, payload_size);
+      red_payload[0] = packet->PayloadType();
+      packet->SetPayloadType(*red_payload_type_);
+      packet->set_is_red(true);
     }
+    packet->set_packet_type(RtpPacketMediaType::kVideo);
+    rtp_packets.emplace_back(std::move(packet));
 
     if (first_frame) {
       if (i == 0) {
