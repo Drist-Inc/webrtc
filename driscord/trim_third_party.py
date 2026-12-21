@@ -278,6 +278,23 @@ def apply(source_dir: Path, state_dir: Path) -> None:
             out_lines.append(ln)
         p.write_text("".join(out_lines))
 
+    # avg_pred_avx2.c defines vpx_highbd_comp_avg_pred_avx2 which calls the
+    # stripped vpx_highbd_comp_avg_pred_sse2; disable that VP9-only block so
+    # COFF/lld-link on Windows has zero unresolved symbols.
+    avg_pred_rel = "third_party/libvpx/source/libvpx/vpx_dsp/x86/avg_pred_avx2.c"
+    avg_pred = backup_file(source_dir, state_dir, avg_pred_rel, backed_up)
+    avg_pred_text = avg_pred.read_text()
+    avg_pred_target = "#if CONFIG_VP9_HIGHBITDEPTH\nvoid vpx_highbd_comp_avg_pred_avx2("
+    if avg_pred_target not in avg_pred_text:
+        raise SystemExit(f"Unexpected {avg_pred_rel}: missing CONFIG_VP9_HIGHBITDEPTH block")
+    avg_pred.write_text(
+        avg_pred_text.replace(
+            avg_pred_target,
+            "#if 0  // Driscord: VP9 highbd stripped\nvoid vpx_highbd_comp_avg_pred_avx2(",
+            1,
+        )
+    )
+
     (state_dir / STATE_MANIFEST).write_text(json.dumps({"files": backed_up}, indent=2) + "\n")
     print(f"Trimmed {len(backed_up)} third_party files (FFmpeg H.264-only, libvpx VP8-only)")
 
