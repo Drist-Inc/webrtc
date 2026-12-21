@@ -20,12 +20,15 @@
 #include "api/audio_codecs/audio_decoder_factory.h"
 #include "api/audio_codecs/audio_decoder_factory_template.h"
 #include "api/audio_codecs/audio_format.h"
-#include "api/audio_codecs/opus/audio_decoder_multi_channel_opus.h"
+#if WEBRTC_USE_LEGACY_AUDIO_CODECS
+#include "api/audio_codecs/opus/audio_decoder_multi_channel_opus.h"  // nogncheck
+#endif
 #include "api/audio_codecs/opus/audio_decoder_opus.h"
 #include "api/scoped_refptr.h"
 
 namespace webrtc {
 
+#if WEBRTC_USE_LEGACY_AUDIO_CODECS
 namespace {
 
 // Modify an audio decoder to not advertise support for anything.
@@ -47,10 +50,15 @@ struct NotAdvertised {
 };
 
 }  // namespace
+#endif
 
 scoped_refptr<AudioDecoderFactory> CreateOpusAudioDecoderFactory() {
+#if WEBRTC_USE_LEGACY_AUDIO_CODECS
   return CreateAudioDecoderFactory<
       AudioDecoderOpus, NotAdvertised<AudioDecoderMultiChannelOpus>>();
+#else
+  return CreateAudioDecoderFactory<AudioDecoderOpus>();
+#endif
 }
 
 }  // namespace webrtc

@@ -1055,8 +1055,10 @@ if (current_os == "linux" || is_android) {
       ":native_api_jni",
       ":video_jni",
       "../../api/environment",
-      "../../modules/video_coding:webrtc_vp9",
     ]
+    if (rtc_libvpx_build_vp9) {
+      deps += [ "../../modules/video_coding:webrtc_vp9" ]
+    }
   }
 
   rtc_library("libaom_av1_encoder_jni") {

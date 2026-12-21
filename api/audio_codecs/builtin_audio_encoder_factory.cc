@@ -15,23 +15,30 @@
 #include <utility>
 #include <vector>
 
-#include "api/audio_codecs/L16/audio_encoder_L16.h"
+#if WEBRTC_USE_LEGACY_AUDIO_CODECS
+#include "api/audio_codecs/L16/audio_encoder_L16.h"  // nogncheck
+#endif
 #include "api/audio_codecs/audio_codec_pair_id.h"
 #include "api/audio_codecs/audio_encoder.h"
 #include "api/audio_codecs/audio_encoder_factory.h"
 #include "api/audio_codecs/audio_encoder_factory_template.h"
 #include "api/audio_codecs/audio_format.h"
-#include "api/audio_codecs/g711/audio_encoder_g711.h"
-#include "api/audio_codecs/g722/audio_encoder_g722.h"
+#if WEBRTC_USE_LEGACY_AUDIO_CODECS
+#include "api/audio_codecs/g711/audio_encoder_g711.h"  // nogncheck
+#include "api/audio_codecs/g722/audio_encoder_g722.h"  // nogncheck
+#endif
 #include "api/field_trials_view.h"
 #include "api/scoped_refptr.h"
 #if WEBRTC_USE_BUILTIN_OPUS
-#include "api/audio_codecs/opus/audio_encoder_multi_channel_opus.h"
+#if WEBRTC_USE_LEGACY_AUDIO_CODECS
+#include "api/audio_codecs/opus/audio_encoder_multi_channel_opus.h"  // nogncheck
+#endif
 #include "api/audio_codecs/opus/audio_encoder_opus.h"  // nogncheck
 #endif
 
 namespace webrtc {
 
+#if WEBRTC_USE_LEGACY_AUDIO_CODECS
 namespace {
 
 // Modify an audio encoder to not advertise support for anything.
@@ -59,15 +66,20 @@ struct NotAdvertised {
 };
 
 }  // namespace
+#endif
 
 scoped_refptr<AudioEncoderFactory> CreateBuiltinAudioEncoderFactory() {
+#if WEBRTC_USE_LEGACY_AUDIO_CODECS
   return CreateAudioEncoderFactory<
-
 #if WEBRTC_USE_BUILTIN_OPUS
       AudioEncoderOpus, NotAdvertised<AudioEncoderMultiChannelOpus>,
 #endif
-
       AudioEncoderG722, AudioEncoderG711, NotAdvertised<AudioEncoderL16>>();
+#elif WEBRTC_USE_BUILTIN_OPUS
+  return CreateAudioEncoderFactory<AudioEncoderOpus>();
+#else
+  return CreateAudioEncoderFactory<>();
+#endif
 }
 
 }  // namespace webrtc

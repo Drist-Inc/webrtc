@@ -4731,11 +4731,14 @@ RTCError SdpOfferAnswerHandler::ValidateSessionDescription(
   RTC_HISTOGRAM_BOOLEAN("WebRTC.PeerConnection.ValidBundledPayloadTypes",
                         error.ok());
   if (!error.ok()) {
-    RTC_LOG(LS_ERROR) << "Bundled payload type collision: " << error.message();
     if (env_.field_trials().IsEnabled(
             "WebRTC-SdpBundlePayloadTypeCollisionCheck")) {
+      RTC_LOG(LS_ERROR) << "Bundled payload type collision: "
+                        << error.message();
       return error;
     }
+    RTC_LOG(LS_VERBOSE) << "Ignoring bundled payload type collision: "
+                        << error.message();
   }
 
   // Validate that there are no collisions of bundled header extensions ids.

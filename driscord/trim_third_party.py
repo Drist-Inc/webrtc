@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""Temporarily trim unused third_party sources inside a WebRTC checkout.
+
+WebRTC's nested Chromium third_party checkouts (ffmpeg, libvpx) compile
+containers, audio codecs, and VP9 that Driscord never uses. This helper
+backs up the few touched files into a state directory and applies minimal
+filter edits before GN/Ninja run; `restore` puts the nested checkouts back
+into a pristine state on exit.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+from pathlib import Path
+
+STATE_MANIFEST = "manifest.json"
+
+def _gn_filter_exclude(var_names: list[str], exclude_var: str, indent: str = "") -> str:
+    lines: list[str] = []
+    for name in var_names:
+        tmp = f"_driscord_tmp_{name}"
+        lines.append(f"{indent}{tmp} = filter_exclude({name}, {exclude_var})")
+        lines.append(f"{indent}{name} = []")
+        lines.append(f"{indent}{name} = {tmp}")
+    return "\n".join(lines) + "\n"
+
+
+FFMPEG_FILTER_SNIPPET = (
+    "\n# Driscord: keep only H.264 software decode (libavcodec H.264 + libavutil).\n"
+    "_driscord_ffmpeg_exclude = [\n"
+    '  "libavformat/*",\n'
+    '  "*aac*",\n'
+    '  "*sbrdsp*",\n'
+    '  "*ac3*",\n'
+    '  "*adts*",\n'
+    '  "*dirac*",\n'
+    '  "*flac*",\n'
+    '  "*mpegaudio*",\n'
+    '  "*mp3*",\n'
+    '  "*vorbis*",\n'
+    '  "*ogg*",\n'
+    '  "*opus*",\n'
+    '  "*vp3*",\n'
+    '  "*vp9*",\n'
+    '  "*kbdwin*",\n'
+    '  "*sinewin*",\n'
+    '  "*matroska*",\n'
+    '  "*mov*",\n'
+    '  "*pcm*",\n'
+    '  "*rawdec*",\n'
+    "]\n"
+    + _gn_filter_exclude(
+        [
+            "ffmpeg_c_sources",
+            "ffmpeg_asm_sources",
+            "ffmpeg_gas_sources",
+            "ffmpeg_asm_deps",
+            "ffmpeg_c_deps",
+        ],
+        "_driscord_ffmpeg_exclude",
+    )
+)
+
+LIBVPX_FILTER_SNIPPET = (
+    "\n# Driscord: strip VP9 and VP9-only highbd sources when rtc_libvpx_build_vp9=false (VP8 camera only).\n"
+    'import("//webrtc.gni")\n'
+    "if (!rtc_libvpx_build_vp9) {\n"
+    '  _driscord_vp9_exclude = [ "*/vp9/*", "*highbd*" ]\n'
+    + _gn_filter_exclude(
+        [
+            "libvpx_srcs_x86",
+            "libvpx_srcs_x86_assembly",
+            "libvpx_srcs_x86_mmx",
+            "libvpx_srcs_x86_sse2",
+            "libvpx_srcs_x86_ssse3",
+            "libvpx_srcs_x86_sse4_1",
+            "libvpx_srcs_x86_avx",
+            "libvpx_srcs_x86_avx2",
+            "libvpx_srcs_x86_avx512",
+            "libvpx_srcs_x86_64",
+            "libvpx_srcs_x86_64_assembly",
+            "libvpx_srcs_x86_64_mmx",
+            "libvpx_srcs_x86_64_sse2",
+            "libvpx_srcs_x86_64_ssse3",
+            "libvpx_srcs_x86_64_sse4_1",
+            "libvpx_srcs_x86_64_avx",
+            "libvpx_srcs_x86_64_avx2",
+            "libvpx_srcs_x86_64_avx512",
+            "libvpx_srcs_arm64",
+            "libvpx_srcs_arm64_neon",
+            "libvpx_srcs_arm64_neon_dotprod",
+            "libvpx_srcs_arm64_neon_i8mm",
+            "libvpx_srcs_arm64_sve",
+            "libvpx_srcs_arm64_sve2",
+            "libvpx_srcs_arm64_highbd",
+            "libvpx_srcs_arm64_highbd_neon",
+            "libvpx_srcs_arm64_highbd_neon_dotprod",
+            "libvpx_srcs_arm64_highbd_neon_i8mm",
+            "libvpx_srcs_arm64_highbd_sve",
+            "libvpx_srcs_arm64_highbd_sve2",
+            "libvpx_srcs_generic",
+        ],
+        "_driscord_vp9_exclude",
+        indent="  ",
+    )
+    + "}\n"
+)
+
+
+def backup_file(source_dir: Path, state_dir: Path, rel: str, backed_up: list[str]) -> Path:
+    src = source_dir / rel
+    dst = state_dir / "files" / rel
+    if rel not in backed_up:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+        backed_up.append(rel)
+    return src
+
+
+def restore(source_dir: Path, state_dir: Path) -> None:
+    manifest_path = state_dir / STATE_MANIFEST
+    if not manifest_path.exists():
+        if state_dir.exists():
+            shutil.rmtree(state_dir)
+        return
+    manifest = json.loads(manifest_path.read_text())
+    for rel in manifest.get("files", []):
+        backup = state_dir / "files" / rel
+        target = source_dir / rel
+        if backup.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(backup, target)
+    shutil.rmtree(state_dir)
+
+
+def apply(source_dir: Path, state_dir: Path) -> None:
+    # Always restore any stale state from an interrupted run first.
+    restore(source_dir, state_dir)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    backed_up: list[str] = []
+
+    # 1. Trim third_party/ffmpeg to H.264 decoder only.
+    ff_build_rel = "third_party/ffmpeg/BUILD.gn"
+    ff_build = backup_file(source_dir, state_dir, ff_build_rel, backed_up)
+    ff_text = ff_build.read_text()
+    anchor = 'import("ffmpeg_options.gni")\n'
+    if anchor not in ff_text:
+        raise SystemExit(f"Unexpected {ff_build_rel}: missing ffmpeg_options.gni import")
+    ff_build.write_text(ff_text.replace(anchor, anchor + FFMPEG_FILTER_SNIPPET, 1))
+
+    ff_config_root = source_dir / "third_party/ffmpeg/chromium/config/Chrome"
+    for codec_list in sorted(ff_config_root.glob("*/*/libavcodec/codec_list.c")):
+        rel = str(codec_list.relative_to(source_dir))
+        p = backup_file(source_dir, state_dir, rel, backed_up)
+        p.write_text(
+            "static const FFCodec * const codec_list[] = {\n"
+            "    &ff_h264_decoder,\n"
+            "    NULL };\n"
+        )
+    for parser_list in sorted(ff_config_root.glob("*/*/libavcodec/parser_list.c")):
+        rel = str(parser_list.relative_to(source_dir))
+        p = backup_file(source_dir, state_dir, rel, backed_up)
+        p.write_text(
+            "static const FFCodecParser * const parser_list[] = {\n"
+            "    &ff_h264_parser,\n"
+            "    NULL };\n"
+        )
+    for demuxer_list in sorted(ff_config_root.glob("*/*/libavformat/demuxer_list.c")):
+        rel = str(demuxer_list.relative_to(source_dir))
+        p = backup_file(source_dir, state_dir, rel, backed_up)
+        p.write_text(
+            "static const FFInputFormat * const demuxer_list[] = {\n"
+            "    NULL };\n"
+        )
+
+    # 2. Trim VP9 sources from third_party/libvpx when rtc_libvpx_build_vp9=false.
+    vpx_build_rel = "third_party/libvpx/BUILD.gn"
+    vpx_build = backup_file(source_dir, state_dir, vpx_build_rel, backed_up)
+    vpx_text = vpx_build.read_text()
+    vpx_anchor = 'import("//third_party/libvpx/libvpx_srcs.gni")\n'
+    if vpx_anchor not in vpx_text:
+        raise SystemExit(f"Unexpected {vpx_build_rel}: missing libvpx_srcs.gni import")
+    vpx_text = vpx_text.replace(vpx_anchor, vpx_anchor + LIBVPX_FILTER_SNIPPET, 1)
+
+    vp9_rc_target = (
+        '    "//third_party/libvpx/source/libvpx/vp9/ratectrl_rtc.cc",\n'
+        '    "//third_party/libvpx/source/libvpx/vp9/ratectrl_rtc.h",\n'
+    )
+    if vp9_rc_target not in vpx_text:
+        raise SystemExit(f"Unexpected {vpx_build_rel}: missing libvpxrc vp9 sources")
+    vpx_text = vpx_text.replace(vp9_rc_target, "", 1)
+    vpx_rc_anchor = '    "//third_party/libvpx/source/libvpx/vpx/internal/vpx_ratectrl_rtc.h",\n  ]\n'
+    if vpx_rc_anchor not in vpx_text:
+        raise SystemExit(f"Unexpected {vpx_build_rel}: missing libvpxrc anchor")
+    vpx_text = vpx_text.replace(
+        vpx_rc_anchor,
+        vpx_rc_anchor
+        + "  if (rtc_libvpx_build_vp9) {\n"
+        + "    sources += [\n"
+        + '      "//third_party/libvpx/source/libvpx/vp9/ratectrl_rtc.cc",\n'
+        + '      "//third_party/libvpx/source/libvpx/vp9/ratectrl_rtc.h",\n'
+        + "    ]\n"
+        + "  }\n",
+        1,
+    )
+    vpx_build.write_text(vpx_text)
+
+    # Also strip VP9-only highbd assignments inside setup_rtcd_internal() so
+    # vpx_dsp_rtcd.c no longer forces 1.1+ MiB of VP9-only highbd SIMD/ASM into
+    # libwebrtc.a and every linked binary, while keeping declarations and
+    # vpx_config.{h,asm} intact so shared VP8/vpx_dsp code compiles cleanly.
+    vpx_config_root = source_dir / "third_party/libvpx/source/config"
+    for rtcd in sorted(vpx_config_root.glob("*/*/vpx_dsp_rtcd.h")):
+        rel = str(rtcd.relative_to(source_dir))
+        p = backup_file(source_dir, state_dir, rel, backed_up)
+        out_lines: list[str] = []
+        in_setup = False
+        for ln in p.read_text().splitlines(keepends=True):
+            if "setup_rtcd_internal(" in ln:
+                in_setup = True
+            if in_setup and "highbd" in ln.lower():
+                continue
+            out_lines.append(ln)
+        p.write_text("".join(out_lines))
+
+    (state_dir / STATE_MANIFEST).write_text(json.dumps({"files": backed_up}, indent=2) + "\n")
+    print(f"Trimmed {len(backed_up)} third_party files (FFmpeg H.264-only, libvpx VP8-only)")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=("apply", "restore"))
+    parser.add_argument("source_dir", type=Path)
+    parser.add_argument("state_dir", type=Path)
+    args = parser.parse_args()
+    if args.action == "apply":
+        apply(args.source_dir, args.state_dir)
+    else:
+        restore(args.source_dir, args.state_dir)
+
+
+if __name__ == "__main__":
+    main()

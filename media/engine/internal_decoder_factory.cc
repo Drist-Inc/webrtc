@@ -27,7 +27,9 @@
 #include "media/base/media_constants.h"
 #include "modules/video_coding/codecs/h264/include/h264.h"
 #include "modules/video_coding/codecs/vp8/include/vp8.h"
-#include "modules/video_coding/codecs/vp9/include/vp9.h"
+#if defined(RTC_ENABLE_VP9)
+#include "modules/video_coding/codecs/vp9/include/vp9.h"  // nogncheck
+#endif
 #include "rtc_base/checks.h"
 #include "rtc_base/logging.h"
 
@@ -52,8 +54,10 @@ std::vector<SdpVideoFormat> InternalDecoderFactory::GetSupportedFormats()
     const {
   std::vector<SdpVideoFormat> formats;
   formats.push_back(SdpVideoFormat::VP8());
+#if defined(RTC_ENABLE_VP9)
   for (const SdpVideoFormat& format : SupportedVP9DecoderCodecs())
     formats.push_back(format);
+#endif
   for (const SdpVideoFormat& h264_format : SupportedH264DecoderCodecs())
     formats.push_back(h264_format);
 
@@ -109,8 +113,10 @@ std::unique_ptr<VideoDecoder> InternalDecoderFactory::Create(
 
   if (absl::EqualsIgnoreCase(format.name, kVp8CodecName))
     return CreateVp8Decoder(env);
+#if defined(RTC_ENABLE_VP9)
   if (absl::EqualsIgnoreCase(format.name, kVp9CodecName))
     return VP9Decoder::Create();
+#endif
   if (absl::EqualsIgnoreCase(format.name, kH264CodecName))
     return H264Decoder::Create();
 

@@ -60,16 +60,23 @@ rtc_library("builtin_audio_decoder_factory") {
   deps = [
     ":audio_codecs_api",
     "..:scoped_refptr",
-    "L16:audio_decoder_L16",
-    "g711:audio_decoder_g711",
-    "g722:audio_decoder_g722",
   ]
   defines = []
-  if (rtc_include_opus) {
+  if (rtc_include_legacy_audio_codecs) {
     deps += [
-      "opus:audio_decoder_multiopus",
-      "opus:audio_decoder_opus",
+      "L16:audio_decoder_L16",
+      "g711:audio_decoder_g711",
+      "g722:audio_decoder_g722",
     ]
+    defines += [ "WEBRTC_USE_LEGACY_AUDIO_CODECS=1" ]
+  } else {
+    defines += [ "WEBRTC_USE_LEGACY_AUDIO_CODECS=0" ]
+  }
+  if (rtc_include_opus) {
+    deps += [ "opus:audio_decoder_opus" ]
+    if (rtc_include_legacy_audio_codecs) {
+      deps += [ "opus:audio_decoder_multiopus" ]
+    }
     defines += [ "WEBRTC_USE_BUILTIN_OPUS=1" ]
   } else {
     defines += [ "WEBRTC_USE_BUILTIN_OPUS=0" ]
@@ -87,17 +94,26 @@ rtc_library("builtin_audio_encoder_factory") {
     ":audio_codecs_api",
     "..:field_trials_view",
     "..:scoped_refptr",
-    "L16:audio_encoder_L16",
-    "g711:audio_encoder_g711",
-    "g722:audio_encoder_g722",
   ]
   defines = []
+  if (rtc_include_legacy_audio_codecs) {
+    deps += [
+      "L16:audio_encoder_L16",
+      "g711:audio_encoder_g711",
+      "g722:audio_encoder_g722",
+    ]
+    defines += [ "WEBRTC_USE_LEGACY_AUDIO_CODECS=1" ]
+  } else {
+    defines += [ "WEBRTC_USE_LEGACY_AUDIO_CODECS=0" ]
+  }
   if (rtc_include_opus) {
     deps += [
       "..:field_trials_view",
-      "opus:audio_encoder_multiopus",
       "opus:audio_encoder_opus",
     ]
+    if (rtc_include_legacy_audio_codecs) {
+      deps += [ "opus:audio_encoder_multiopus" ]
+    }
     defines += [ "WEBRTC_USE_BUILTIN_OPUS=1" ]
   } else {
     defines += [ "WEBRTC_USE_BUILTIN_OPUS=0" ]
@@ -114,9 +130,15 @@ rtc_library("opus_audio_decoder_factory") {
   deps = [
     ":audio_codecs_api",
     "..:scoped_refptr",
-    "opus:audio_decoder_multiopus",
     "opus:audio_decoder_opus",
   ]
+  defines = []
+  if (rtc_include_legacy_audio_codecs) {
+    deps += [ "opus:audio_decoder_multiopus" ]
+    defines += [ "WEBRTC_USE_LEGACY_AUDIO_CODECS=1" ]
+  } else {
+    defines += [ "WEBRTC_USE_LEGACY_AUDIO_CODECS=0" ]
+  }
 }
 
 rtc_library("opus_audio_encoder_factory") {
@@ -130,7 +152,13 @@ rtc_library("opus_audio_encoder_factory") {
     ":audio_codecs_api",
     "..:field_trials_view",
     "..:scoped_refptr",
-    "opus:audio_encoder_multiopus",
     "opus:audio_encoder_opus",
   ]
+  defines = []
+  if (rtc_include_legacy_audio_codecs) {
+    deps += [ "opus:audio_encoder_multiopus" ]
+    defines += [ "WEBRTC_USE_LEGACY_AUDIO_CODECS=1" ]
+  } else {
+    defines += [ "WEBRTC_USE_LEGACY_AUDIO_CODECS=0" ]
+  }
 }

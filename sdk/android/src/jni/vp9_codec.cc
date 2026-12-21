@@ -11,7 +11,9 @@
 #include <jni.h>
 
 #include "api/environment/environment.h"
-#include "modules/video_coding/codecs/vp9/include/vp9.h"
+#if defined(RTC_ENABLE_VP9)
+#include "modules/video_coding/codecs/vp9/include/vp9.h"  // nogncheck
+#endif
 #include "sdk/android/generated_libvpx_vp9_jni/LibvpxVp9Decoder_jni.h"
 #include "sdk/android/generated_libvpx_vp9_jni/LibvpxVp9Encoder_jni.h"
 #include "sdk/android/native_api/jni/java_types.h"
@@ -21,21 +23,37 @@ namespace webrtc {
 namespace jni {
 
 jlong JNI_LibvpxVp9Encoder_Create(JNIEnv* jni, jlong j_webrtc_env_ref) {
+#if defined(RTC_ENABLE_VP9)
   return NativeToJavaPointer(
       CreateVp9Encoder(*reinterpret_cast<const Environment*>(j_webrtc_env_ref))
           .release());
+#else
+  return 0;
+#endif
 }
 
 static jboolean JNI_LibvpxVp9Encoder_IsSupported(JNIEnv* jni) {
+#if defined(RTC_ENABLE_VP9)
   return !SupportedVP9Codecs().empty();
+#else
+  return JNI_FALSE;
+#endif
 }
 
 static jlong JNI_LibvpxVp9Decoder_CreateDecoder(JNIEnv* jni) {
+#if defined(RTC_ENABLE_VP9)
   return jlongFromPointer(VP9Decoder::Create().release());
+#else
+  return 0;
+#endif
 }
 
 static jboolean JNI_LibvpxVp9Decoder_IsSupported(JNIEnv* jni) {
+#if defined(RTC_ENABLE_VP9)
   return !SupportedVP9Codecs().empty();
+#else
+  return JNI_FALSE;
+#endif
 }
 
 }  // namespace jni

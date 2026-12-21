@@ -212,6 +212,13 @@ declare_args() {
   # WebRTC.framework)
   rtc_include_builtin_audio_codecs = true
 
+  # When set to false, builtin/opus audio codec factories omit legacy G711,
+  # G722, L16 and multi-channel Opus adapters and keep only standard Opus.
+  rtc_include_legacy_audio_codecs = true
+
+  # When set to false, libwebrtc omits modules/video_capture camera backends.
+  rtc_include_video_capture = true
+
   # When set to true and in a standalone build, it will undefine UNICODE and
   # _UNICODE (which are always defined globally by the Chromium Windows
   # toolchain).

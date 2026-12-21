@@ -152,14 +152,18 @@ flock 9
 OPUS_DIR="$SOURCE_DIR/third_party/opus"
 OPUS_STOCK="$CHECKOUT_ROOT/.driscord-opus-stock"
 OPUS_STAGING="$CHECKOUT_ROOT/.driscord-opus-staging"
-restore_opus() {
+TRIM_STATE="$CHECKOUT_ROOT/.driscord-trimmed-third-party"
+restore_third_party() {
     if [[ -d "$OPUS_STOCK" ]]; then
         rm -rf "$OPUS_DIR"
         mv "$OPUS_STOCK" "$OPUS_DIR"
     fi
     rm -rf "$OPUS_STAGING"
+    if [[ -d "$TRIM_STATE" && -d "$SOURCE_DIR" ]]; then
+        python3 "$DRISCORD_DIR/trim_third_party.py" restore "$SOURCE_DIR" "$TRIM_STATE"
+    fi
 }
-restore_opus
+restore_third_party
 
 APPLIED_BUILD_PATCH_DIR="$CHECKOUT_ROOT/.driscord-applied-build-patches"
 if [ -e "$SOURCE_DIR/build/.git" ]; then
@@ -275,7 +279,8 @@ opus_url=https://downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz
 opus_checksum() {
     printf '%s  %s\n' "$opus_sha" "$1" | sha256sum --check --status
 }
-trap restore_opus EXIT
+trap restore_third_party EXIT
+python3 "$DRISCORD_DIR/trim_third_party.py" apply "$SOURCE_DIR" "$TRIM_STATE"
 mkdir -p "$OPUS_STAGING/src"
 if ! opus_checksum "$opus_archive" 2>/dev/null; then
     if [[ -n "${CI_FETCH_URL:-}" ]]; then
@@ -352,6 +357,11 @@ symbol_level=0
 proprietary_codecs=true
 ffmpeg_branding="Chrome"
 rtc_use_h265=false
+rtc_libvpx_build_vp9=false
+rtc_include_legacy_audio_codecs=false
+rtc_include_video_capture=false
+rtc_disable_trace_events=true
+rtc_disable_metrics=true
 rtc_rust=false
 enable_rust=false
 cc_wrapper="ccache"

@@ -25,7 +25,9 @@
 #include "api/video_codecs/video_encoder_factory_template_libaom_av1_adapter.h"  // nogncheck
 #endif
 #include "api/video_codecs/video_encoder_factory_template_libvpx_vp8_adapter.h"
-#include "api/video_codecs/video_encoder_factory_template_libvpx_vp9_adapter.h"
+#if defined(RTC_ENABLE_VP9)
+#include "api/video_codecs/video_encoder_factory_template_libvpx_vp9_adapter.h"  // nogncheck
+#endif
 #if defined(WEBRTC_USE_H264)
 #include "api/video_codecs/video_encoder_factory_template_open_h264_adapter.h"  // nogncheck
 #endif
@@ -33,14 +35,20 @@
 namespace webrtc {
 namespace {
 
-using Factory = VideoEncoderFactoryTemplate<LibvpxVp8EncoderTemplateAdapter,
+using Factory = VideoEncoderFactoryTemplate<LibvpxVp8EncoderTemplateAdapter
 #if defined(WEBRTC_USE_H264)
-                                            OpenH264EncoderTemplateAdapter,
+                                            ,
+                                            OpenH264EncoderTemplateAdapter
 #endif
 #if defined(RTC_USE_LIBAOM_AV1_ENCODER)
-                                            LibaomAv1EncoderTemplateAdapter,
+                                            ,
+                                            LibaomAv1EncoderTemplateAdapter
 #endif
-                                            LibvpxVp9EncoderTemplateAdapter>;
+#if defined(RTC_ENABLE_VP9)
+                                            ,
+                                            LibvpxVp9EncoderTemplateAdapter
+#endif
+                                            >;
 }  // namespace
 
 std::vector<SdpVideoFormat> InternalEncoderFactory::GetSupportedFormats()
