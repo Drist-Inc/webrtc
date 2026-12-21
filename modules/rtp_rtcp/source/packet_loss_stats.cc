@@ -10,21 +10,11 @@
 
 #include "modules/rtp_rtcp/source/packet_loss_stats.h"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
-#include <iterator>
-#include <set>
-#include <vector>
-
-#include "rtc_base/checks.h"
 
 namespace webrtc {
-namespace {
-
-// After this many packets are added, adding additional packets will cause the
-// oldest packets to be pruned from the buffer.
-constexpr int kBufferSize = 100;
-
-}  // namespace
 
 PacketLossStats::PacketLossStats()
     : single_loss_historic_count_(0),
@@ -34,19 +24,27 @@ PacketLossStats::PacketLossStats()
 PacketLossStats::~PacketLossStats() = default;
 
 void PacketLossStats::AddLostPacket(uint16_t sequence_number) {
-  // Detect sequence number wrap around.
-  if (!lost_packets_buffer_.empty() &&
-      static_cast<int>(*(lost_packets_buffer_.rbegin())) - sequence_number >
-          0x8000) {
-    // The buffer contains large numbers and this is a small number.
-    lost_packets_wrapped_buffer_.insert(sequence_number);
-  } else {
-    lost_packets_buffer_.insert(sequence_number);
+  const bool wrapped =
+      wrap_index_ > 0 &&
+      lost_packets_[wrap_index_ - 1] - sequence_number > 0x8000;
+  auto first = lost_packets_.begin() + (wrapped ? wrap_index_ : 0);
+  auto last = lost_packets_.begin() + (wrapped ? size_ : wrap_index_);
+  auto pos = last;
+  if (first != last && sequence_number <= last[-1]) {
+    pos = std::lower_bound(first, last, sequence_number);
+    if (*pos == sequence_number) {
+      return;
+    }
   }
-  if (lost_packets_wrapped_buffer_.size() + lost_packets_buffer_.size() >
-          kBufferSize ||
-      (!lost_packets_wrapped_buffer_.empty() &&
-       *(lost_packets_wrapped_buffer_.rbegin()) > 0x4000)) {
+  auto end = lost_packets_.begin() + size_;
+  std::move_backward(pos, end, end + 1);
+  *pos = sequence_number;
+  ++size_;
+  if (!wrapped) {
+    ++wrap_index_;
+  }
+  while (size_ > kBufferSize ||
+         (wrap_index_ < size_ && lost_packets_[size_ - 1] > 0x4000)) {
     PruneBuffer();
   }
 }
@@ -76,69 +74,39 @@ void PacketLossStats::ComputeLossCounts(
   *out_single_loss_count = single_loss_historic_count_;
   *out_multiple_loss_event_count = multiple_loss_historic_event_count_;
   *out_multiple_loss_packet_count = multiple_loss_historic_packet_count_;
-  if (lost_packets_buffer_.empty()) {
-    RTC_DCHECK(lost_packets_wrapped_buffer_.empty());
-    return;
-  }
-  uint16_t last_num = 0;
-  int sequential_count = 0;
-  std::vector<const std::set<uint16_t>*> buffers;
-  buffers.push_back(&lost_packets_buffer_);
-  buffers.push_back(&lost_packets_wrapped_buffer_);
-  for (const auto* buffer : buffers) {
-    for (auto it = buffer->begin(); it != buffer->end(); ++it) {
-      uint16_t current_num = *it;
-      if (sequential_count > 0 && current_num != ((last_num + 1) & 0xFFFF)) {
-        if (sequential_count == 1) {
-          (*out_single_loss_count)++;
-        } else {
-          (*out_multiple_loss_event_count)++;
-          *out_multiple_loss_packet_count += sequential_count;
-        }
-        sequential_count = 0;
-      }
-      sequential_count++;
-      last_num = current_num;
+  for (size_t i = 0; i < size_;) {
+    const size_t count = RunLength(i);
+    if (count == 1) {
+      ++*out_single_loss_count;
+    } else {
+      ++*out_multiple_loss_event_count;
+      *out_multiple_loss_packet_count += static_cast<int>(count);
     }
-  }
-  if (sequential_count == 1) {
-    (*out_single_loss_count)++;
-  } else if (sequential_count > 1) {
-    (*out_multiple_loss_event_count)++;
-    *out_multiple_loss_packet_count += sequential_count;
+    i += count;
   }
 }
 
+// A run can continue across the split from 65535 to 0.
+size_t PacketLossStats::RunLength(size_t start) const {
+  size_t end = start + 1;
+  while (end < size_ && lost_packets_[end] ==
+                            static_cast<uint16_t>(lost_packets_[end - 1] + 1)) {
+    ++end;
+  }
+  return end - start;
+}
+
 void PacketLossStats::PruneBuffer() {
-  // Remove the oldest lost packet and any contiguous packets and move them
-  // into the historic counts.
-  auto it = lost_packets_buffer_.begin();
-  uint16_t last_removed = 0;
-  int remove_count = 0;
-  // Count adjacent packets and continue counting if it is wrap around by
-  // swapping in the wrapped buffer and letting our value wrap as well.
-  while (remove_count == 0 || (!lost_packets_buffer_.empty() &&
-                               *it == ((last_removed + 1) & 0xFFFF))) {
-    last_removed = *it;
-    remove_count++;
-    auto to_erase = it++;
-    lost_packets_buffer_.erase(to_erase);
-    if (lost_packets_buffer_.empty()) {
-      lost_packets_buffer_.swap(lost_packets_wrapped_buffer_);
-      it = lost_packets_buffer_.begin();
-    }
-  }
-  if (remove_count > 1) {
-    multiple_loss_historic_event_count_++;
-    multiple_loss_historic_packet_count_ += remove_count;
+  const size_t count = RunLength(0);
+  std::move(lost_packets_.begin() + count, lost_packets_.begin() + size_,
+            lost_packets_.begin());
+  size_ -= count;
+  wrap_index_ = count < wrap_index_ ? wrap_index_ - count : size_;
+  if (count > 1) {
+    ++multiple_loss_historic_event_count_;
+    multiple_loss_historic_packet_count_ += static_cast<int>(count);
   } else {
-    single_loss_historic_count_++;
-  }
-  // Continue pruning if the wrapped buffer is beyond a threshold and there are
-  // things left in the pre-wrapped buffer.
-  if (!lost_packets_wrapped_buffer_.empty() &&
-      *(lost_packets_wrapped_buffer_.rbegin()) > 0x4000) {
-    PruneBuffer();
+    ++single_loss_historic_count_;
   }
 }
 

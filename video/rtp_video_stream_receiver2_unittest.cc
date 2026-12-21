@@ -3007,7 +3007,7 @@ TEST_F(RtpVideoStreamReceiver2Test, DoesNotLogRecoveredPacketToEventLog) {
   rtp_video_stream_receiver_->OnRtpPacket(recovered_packet);
 }
 
-TEST_F(RtpVideoStreamReceiver2Test, PrunesHistoryMapsOnUndecodableFrames) {
+TEST_F(RtpVideoStreamReceiver2Test, PrunesHistoryOnUndecodableFrames) {
   const std::vector<uint8_t> data = {0, 1, 2, 3, 4};
   rtp_video_stream_receiver_->StartReceive();
 
@@ -3016,8 +3016,6 @@ TEST_F(RtpVideoStreamReceiver2Test, PrunesHistoryMapsOnUndecodableFrames) {
       RtpHeaderExtensionId(5));
 
   // Inject 2049 complete single-packet frames.
-  // Each frame completes and inserts an entry into last_seq_num_for_pic_id_
-  // and last_timestamp_for_pic_id_.
   // After 2048 frames (kMaxFrameHistorySize), the capacity limit is reached,
   // and oldest entries are evicted as new ones arrive.
   for (int i = 1; i <= 2049; ++i) {
@@ -3044,29 +3042,17 @@ TEST_F(RtpVideoStreamReceiver2Test, PrunesHistoryMapsOnUndecodableFrames) {
     rtp_video_stream_receiver_->OnRtpPacket(rtp_packet);
   }
 
-  // Verify that history maps are bounded by kMaxFrameHistorySize (2048).
-  ASSERT_EQ(rtp_video_stream_receiver_->last_seq_num_for_pic_id().size(),
-            2048u);
-  ASSERT_EQ(rtp_video_stream_receiver_->last_timestamp_for_pic_id().size(),
-            2048u);
-
-  // Verify that the oldest frame (1) was evicted, while newer frames (2..2049)
-  // are retained.
-  EXPECT_FALSE(
-      rtp_video_stream_receiver_->last_seq_num_for_pic_id().contains(1));
-  EXPECT_FALSE(
-      rtp_video_stream_receiver_->last_timestamp_for_pic_id().contains(1));
-  EXPECT_EQ(
-      rtp_video_stream_receiver_->last_seq_num_for_pic_id().begin()->first, 2);
-  EXPECT_EQ(
-      rtp_video_stream_receiver_->last_seq_num_for_pic_id().rbegin()->first,
-      2049);
+  const auto& history = rtp_video_stream_receiver_->frame_history();
+  ASSERT_EQ(history.size(), 2048u);
+  EXPECT_FALSE(history.contains(1));
+  EXPECT_EQ(history.begin()->first, 2);
+  EXPECT_EQ(history.rbegin()->first, 2049);
+  EXPECT_EQ(history.rbegin()->second.last_seq_num, 2049);
+  EXPECT_EQ(history.rbegin()->second.rtp_timestamp, 90000u + 2049 * 3000);
 
   // Calling FrameDecoded for the newest frame clears all remaining entries.
   rtp_video_stream_receiver_->FrameDecoded(2049);
-  EXPECT_THAT(rtp_video_stream_receiver_->last_seq_num_for_pic_id(), IsEmpty());
-  EXPECT_THAT(rtp_video_stream_receiver_->last_timestamp_for_pic_id(),
-              IsEmpty());
+  EXPECT_THAT(history, IsEmpty());
 }
 
 TEST_F(RtpVideoStreamReceiver2Test, RemoveReceiveCodecsResetsState) {

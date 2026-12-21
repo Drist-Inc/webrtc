@@ -13,7 +13,8 @@
 
 #include <stdint.h>
 
-#include <set>
+#include <array>
+#include <cstddef>
 
 namespace webrtc {
 
@@ -41,8 +42,12 @@ class PacketLossStats {
   int GetMultipleLossPacketCount() const;
 
  private:
-  std::set<uint16_t> lost_packets_buffer_;
-  std::set<uint16_t> lost_packets_wrapped_buffer_;
+  // Two sorted ranges, split at wrap_index_. One extra slot for insertion
+  // before pruning the oldest run.
+  static constexpr size_t kBufferSize = 100;
+  std::array<uint16_t, kBufferSize + 1> lost_packets_{};
+  size_t wrap_index_ = 0;
+  size_t size_ = 0;
   int single_loss_historic_count_;
   int multiple_loss_historic_event_count_;
   int multiple_loss_historic_packet_count_;
@@ -50,6 +55,7 @@ class PacketLossStats {
   void ComputeLossCounts(int* out_single_loss_count,
                          int* out_multiple_loss_event_count,
                          int* out_multiple_loss_packet_count) const;
+  size_t RunLength(size_t start) const;
   void PruneBuffer();
 };
 

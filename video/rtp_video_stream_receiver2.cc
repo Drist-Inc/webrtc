@@ -697,8 +697,8 @@ std::optional<int64_t> RtpVideoStreamReceiver2::UnwrapSequenceNumberOrRecover(
     video_structure_.reset();
     video_structure_frame_id_.reset();
     stashed_packets_.clear();
-    last_seq_num_for_pic_id_.clear();
-    last_timestamp_for_pic_id_.clear();
+    frame_history_.clear();
+    spare_frame_ = {};
     last_received_rtp_system_time_.reset();
     last_received_keyframe_rtp_system_time_.reset();
     last_received_keyframe_rtp_timestamp_.reset();
@@ -1149,18 +1149,23 @@ void RtpVideoStreamReceiver2::OnCompleteFrames(
     RtpFrameReferenceFinder::ReturnVector frames) {
   RTC_DCHECK_RUN_ON(network_queue_);
   for (auto& frame : frames) {
-    last_seq_num_for_pic_id_[frame->Id()] = frame->last_seq_num();
-    last_timestamp_for_pic_id_[frame->Id()] = frame->RtpTimestamp();
+    // Reuse one decoded or evicted entry on the steady-state path.
+    auto it = frame_history_.end();
+    if (spare_frame_.empty()) {
+      it = frame_history_.try_emplace(it, frame->Id());
+    } else {
+      spare_frame_.key() = frame->Id();
+      it = frame_history_.insert(it, std::move(spare_frame_));
+    }
+    // A repeated picture ID updates the existing entry.
+    it->second = {frame->last_seq_num(), frame->RtpTimestamp()};
 
     last_completed_picture_id_ =
         std::max(last_completed_picture_id_, frame->Id());
     complete_frame_callback_->OnCompleteFrame(std::move(frame));
   }
-  while (last_seq_num_for_pic_id_.size() > kMaxFrameHistorySize) {
-    last_seq_num_for_pic_id_.erase(last_seq_num_for_pic_id_.begin());
-  }
-  while (last_timestamp_for_pic_id_.size() > kMaxFrameHistorySize) {
-    last_timestamp_for_pic_id_.erase(last_timestamp_for_pic_id_.begin());
+  while (frame_history_.size() > kMaxFrameHistorySize) {
+    spare_frame_ = frame_history_.extract(frame_history_.begin());
   }
 }
 
@@ -1704,30 +1709,22 @@ void RtpVideoStreamReceiver2::FrameContinuous(int64_t picture_id) {
   if (!nack_module_)
     return;
 
-  int seq_num = -1;
-  auto seq_num_it = last_seq_num_for_pic_id_.find(picture_id);
-  if (seq_num_it != last_seq_num_for_pic_id_.end())
-    seq_num = seq_num_it->second;
-  if (seq_num != -1)
-    nack_module_->ClearUpTo(seq_num);
+  auto it = frame_history_.find(picture_id);
+  if (it != frame_history_.end()) {
+    nack_module_->ClearUpTo(it->second.last_seq_num);
+  }
 }
 
 void RtpVideoStreamReceiver2::FrameDecoded(int64_t picture_id) {
   RTC_DCHECK_RUN_ON(network_queue_);
-  auto seq_num_it = last_seq_num_for_pic_id_.find(picture_id);
-  if (seq_num_it == last_seq_num_for_pic_id_.end()) {
+  auto it = frame_history_.find(picture_id);
+  if (it == frame_history_.end()) {
     RTC_LOG(LS_WARNING) << "Frame with id " << picture_id
-                        << " not found in frame history maps.";
+                        << " not found in frame history.";
     return;
   }
 
-  const uint16_t seq_num = seq_num_it->second;
-  std::optional<uint32_t> rtp_timestamp;
-  auto ts_it = last_timestamp_for_pic_id_.find(picture_id);
-  if (ts_it != last_timestamp_for_pic_id_.end()) {
-    rtp_timestamp = ts_it->second;
-  }
-
+  const auto [seq_num, rtp_timestamp] = it->second;
   const int64_t unwrapped_seq_num = rtp_seq_num_unwrapper_.PeekUnwrap(seq_num);
   if (newest_media_seq_num_.has_value() &&
       unwrapped_seq_num > *newest_media_seq_num_) {
@@ -1737,19 +1734,12 @@ void RtpVideoStreamReceiver2::FrameDecoded(int64_t picture_id) {
                         << picture_id << " seq=" << seq_num
                         << " unwrapped=" << unwrapped_seq_num
                         << " newest=" << *newest_media_seq_num_;
-    last_seq_num_for_pic_id_.erase(seq_num_it);
-    if (ts_it != last_timestamp_for_pic_id_.end()) {
-      last_timestamp_for_pic_id_.erase(ts_it);
-    }
+    frame_history_.erase(it);
     return;
   }
 
-  last_seq_num_for_pic_id_.erase(last_seq_num_for_pic_id_.begin(),
-                                 ++seq_num_it);
-  if (ts_it != last_timestamp_for_pic_id_.end()) {
-    last_timestamp_for_pic_id_.erase(last_timestamp_for_pic_id_.begin(),
-                                     ++ts_it);
-  }
+  frame_history_.erase(frame_history_.begin(), it);
+  spare_frame_ = frame_history_.extract(it);
   packet_buffer_.ClearTo(unwrapped_seq_num);
   if (sframe_packet_buffer_ != nullptr) {
     sframe_packet_buffer_->ClearTo(seq_num);

@@ -171,13 +171,13 @@ class RtpVideoStreamReceiver2 : public RecoveredPacketReceiver,
   void OnRtpPacket(const RtpPacketReceived& packet) override;
 
   // Public only for tests.
-  const std::map<int64_t, uint16_t>& last_seq_num_for_pic_id() const {
+  struct FrameInfo {
+    uint16_t last_seq_num;
+    uint32_t rtp_timestamp;
+  };
+  const std::map<int64_t, FrameInfo>& frame_history() const {
     RTC_DCHECK_RUN_ON(network_queue_);
-    return last_seq_num_for_pic_id_;
-  }
-  const std::map<int64_t, uint32_t>& last_timestamp_for_pic_id() const {
-    RTC_DCHECK_RUN_ON(network_queue_);
-    return last_timestamp_for_pic_id_;
+    return frame_history_;
   }
 
   // Implements RecoveredPacketReceiver.
@@ -461,9 +461,8 @@ class RtpVideoStreamReceiver2 : public RecoveredPacketReceiver,
   std::optional<VideoCodecType> current_codec_ RTC_GUARDED_BY(network_queue_);
   uint32_t last_assembled_frame_rtp_timestamp_ RTC_GUARDED_BY(network_queue_);
 
-  std::map<int64_t, uint16_t> last_seq_num_for_pic_id_
-      RTC_GUARDED_BY(network_queue_);
-  std::map<int64_t, uint32_t> last_timestamp_for_pic_id_
+  std::map<int64_t, FrameInfo> frame_history_ RTC_GUARDED_BY(network_queue_);
+  decltype(frame_history_)::node_type spare_frame_
       RTC_GUARDED_BY(network_queue_);
   video_coding::H264SpsPpsTracker tracker_ RTC_GUARDED_BY(network_queue_);
 

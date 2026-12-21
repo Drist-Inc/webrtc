@@ -12,8 +12,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <iterator>
-#include <utility>
 
 #include "api/neteq/tick_timer.h"
 #include "rtc_base/checks.h"
@@ -24,6 +24,14 @@ PacketArrivalHistory::PacketArrivalHistory(const TickTimer* tick_timer,
                                            int window_size_ms)
     : tick_timer_(tick_timer), window_size_ms_(window_size_ms) {}
 
+void PacketArrivalHistory::PacketQueue::CompactIfFull() {
+  // Amortize compaction over at least one eighth of the live window.
+  if (packets.size() == packets.capacity() && first > size() / 8) {
+    packets.erase(packets.begin(), packets.begin() + first);
+    first = 0;
+  }
+}
+
 bool PacketArrivalHistory::Insert(uint32_t rtp_timestamp,
                                   int packet_length_samples) {
   int64_t arrival_timestamp =
@@ -31,63 +39,62 @@ bool PacketArrivalHistory::Insert(uint32_t rtp_timestamp,
   PacketArrival packet(timestamp_unwrapper_.Unwrap(rtp_timestamp),
                        arrival_timestamp, packet_length_samples);
   const int64_t window_samples = window_size_ms_ * sample_rate_khz_;
+  history_.CompactIfFull();
   const bool advances_window =
-      history_.empty() || packet.rtp_timestamp > history_.rbegin()->first;
+      history_.empty() || packet.rtp_timestamp > history_.back().rtp_timestamp;
   if (!advances_window &&
-      packet.rtp_timestamp + window_samples < history_.rbegin()->first) {
+      packet.rtp_timestamp + window_samples < history_.back().rtp_timestamp) {
     return false;
   }
 
-  // Even a newer timestamp can fall inside the last packet.
-  auto next = advances_window ? history_.end()
-                              : history_.upper_bound(packet.rtp_timestamp);
-  if (next != history_.begin() && std::prev(next)->second.contains(packet)) {
-    return false;
+  auto first = history_.packets.begin() + history_.first;
+  auto next = history_.packets.end();
+  if (!advances_window) {
+    next = std::ranges::upper_bound(first, next, packet.rtp_timestamp, {},
+                                    &PacketArrival::rtp_timestamp);
+  }
+  if (next != first) {
+    const auto& prev = *std::prev(next);
+    if (prev.contains(packet)) {
+      return false;
+    }
+    // Preserve the original length when a longer duplicate is reported.
+    if (prev.rtp_timestamp == packet.rtp_timestamp) {
+      return true;
+    }
   }
   if (!advances_window) {
     // Reordered packets don't affect delay extrema.
-    history_.emplace_hint(next, packet.rtp_timestamp, packet);
+    history_.packets.insert(next, packet);
     return true;
   }
 
-  // Reuse an expired node instead of allocating one per in-order packet.
-  decltype(history_)::node_type expired;
-  while (!history_.empty() &&
-         history_.begin()->first + window_samples < packet.rtp_timestamp) {
-    if (history_.begin()->second == min_packet_arrivals_.front()) {
-      min_packet_arrivals_.pop_front();
+  const int64_t oldest = packet.rtp_timestamp - window_samples;
+  auto expire = [oldest](PacketQueue& queue) {
+    while (!queue.empty() && queue.front().rtp_timestamp < oldest) {
+      ++queue.first;
     }
-    if (history_.begin()->second == max_packet_arrivals_.front()) {
-      max_packet_arrivals_.pop_front();
-    }
-    expired = history_.extract(history_.begin());
-  }
-  if (expired.empty()) {
-    history_.emplace_hint(history_.end(), packet.rtp_timestamp, packet);
-  } else {
-    expired.key() = packet.rtp_timestamp;
-    expired.mapped() = packet;
-    history_.insert(history_.end(), std::move(expired));
-  }
+  };
+  expire(history_);
+  history_.packets.push_back(packet);
 
-  // Ensure ordering constraints.
-  while (!min_packet_arrivals_.empty() &&
-         packet <= min_packet_arrivals_.back()) {
-    min_packet_arrivals_.pop_back();
-  }
-  while (!max_packet_arrivals_.empty() &&
-         packet >= max_packet_arrivals_.back()) {
-    max_packet_arrivals_.pop_back();
-  }
-  min_packet_arrivals_.push_back(packet);
-  max_packet_arrivals_.push_back(packet);
+  auto update = [&](PacketQueue& queue, auto dominates) {
+    expire(queue);
+    while (!queue.empty() && dominates(packet, queue.back())) {
+      queue.packets.pop_back();
+    }
+    queue.CompactIfFull();
+    queue.packets.push_back(packet);
+  };
+  update(min_packet_arrivals_, std::less_equal<>());
+  update(max_packet_arrivals_, std::greater_equal<>());
   return true;
 }
 
 void PacketArrivalHistory::Reset() {
-  history_.clear();
-  min_packet_arrivals_.clear();
-  max_packet_arrivals_.clear();
+  history_.Clear();
+  min_packet_arrivals_.Clear();
+  max_packet_arrivals_.Clear();
   timestamp_unwrapper_.Reset();
 }
 
@@ -114,7 +121,7 @@ bool PacketArrivalHistory::IsNewestRtpTimestamp(uint32_t rtp_timestamp) const {
   }
   int64_t unwrapped_rtp_timestamp =
       timestamp_unwrapper_.PeekUnwrap(rtp_timestamp);
-  return unwrapped_rtp_timestamp == history_.rbegin()->second.rtp_timestamp;
+  return unwrapped_rtp_timestamp == history_.back().rtp_timestamp;
 }
 
 int PacketArrivalHistory::GetPacketArrivalDelayMs(

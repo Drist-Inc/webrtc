@@ -13,8 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <deque>
-#include <map>
+#include <vector>
 
 #include "api/neteq/tick_timer.h"
 #include "rtc_base/numerics/sequence_number_unwrapper.h"
@@ -66,14 +65,6 @@ class PacketArrivalHistory {
     int64_t rtp_timestamp;
     int64_t arrival_timestamp;
     int length_samples;
-    bool operator==(const PacketArrival& other) const {
-      return rtp_timestamp == other.rtp_timestamp &&
-             arrival_timestamp == other.arrival_timestamp &&
-             length_samples == other.length_samples;
-    }
-    bool operator!=(const PacketArrival& other) const {
-      return !(*this == other);
-    }
     bool operator<=(const PacketArrival& other) const {
       return arrival_timestamp - rtp_timestamp <=
              other.arrival_timestamp - other.rtp_timestamp;
@@ -88,6 +79,24 @@ class PacketArrivalHistory {
                  other.rtp_timestamp + other.length_samples;
     }
   };
+
+  // Use contiguous storage for both the sorted history and the delay queues.
+  // Expire from the front without shifting the whole window on each packet.
+  struct PacketQueue {
+    std::vector<PacketArrival> packets;
+    size_t first = 0;
+
+    size_t size() const { return packets.size() - first; }
+    bool empty() const { return first == packets.size(); }
+    const PacketArrival& front() const { return packets[first]; }
+    const PacketArrival& back() const { return packets.back(); }
+    void CompactIfFull();
+    void Clear() {
+      packets.clear();
+      first = 0;
+    }
+  };
+
   int GetPacketArrivalDelayMs(const PacketArrival& packet_arrival) const;
 
   const TickTimer* tick_timer_;
@@ -95,11 +104,11 @@ class PacketArrivalHistory {
   int sample_rate_khz_ = 0;
   RtpTimestampUnwrapper timestamp_unwrapper_;
   // Packet history ordered by rtp timestamp.
-  std::map<int64_t, PacketArrival> history_;
+  PacketQueue history_;
   // Tracks min/max packet arrivals in `history_` in ascending/descending order.
   // Reordered packets are excluded.
-  std::deque<PacketArrival> min_packet_arrivals_;
-  std::deque<PacketArrival> max_packet_arrivals_;
+  PacketQueue min_packet_arrivals_;
+  PacketQueue max_packet_arrivals_;
 };
 
 }  // namespace webrtc
