@@ -75,3 +75,30 @@ Use a pinned CPU, alternate the order and compare medians over repeated runs.
   used 289,200 instead of 386,000 payload bytes. Only 200 frames had a backup.
   Keep this opt-in because SFU feedback cannot detect viewer-only loss.
   The primary stream and microphone DRED configuration stay unchanged.
+
+## Fork trimming & hotpath optimizations (`v160-driscord.2`)
+
+- **Dead-weight & static `.bss` trimming (`driscord/trim_third_party.py`, `driscord/build_sdk.sh`):**
+  - Stripped VP9 & high-bit-depth libvpx, Perfetto tracing, legacy audio codecs
+    (Opus-only), `video_capture_internal_impl`, SCReAM CC (`rtc_include_scream_cc=false`),
+    non-H.264 FFmpeg codecs/containers, FFmpeg `h274` Film Grain (`-684 KiB` `.bss`),
+    and enabled `CHROMIUM_NO_LOGGING` in release Opus/FFmpeg builds.
+  - Linked `test_livekit_media` size dropped from `30.64 MiB` (`1.57 MiB` `.bss`)
+    to `27.16 MiB` (`352 KiB` `.bss`, `-77.6%` `.bss`, `-2.24 MiB` `.text`).
+- **Post-stream memory retention fixes:**
+  - `H264DecoderImpl::Release()` now releases `ffmpeg_buffer_pool_` (reclaiming up to
+    32 retained I420 frames immediately on decode stop instead of waiting for destruction).
+  - `PacketBuffer::ClearInternal()` shrinks `buffer_` back to `start_buffer_size_`
+    after transient packet-loss expansion.
+- **`RtpPacketHistory` (`driscord/rtp_history_bench.cc`):**
+  - Replaced `std::deque<StoredPacket>` with power-of-two `PacketRing` (reclaiming
+    storage on `Reset()`) and deferred `large_payload_packet_` materialization in
+    `PaddingMode::kRecentLargePacket` until eviction/replacement.
+  - `--verify` is byte-identical (`3,992 B`). On 100k video packets: allocations fell
+    `10,006 -> 6` (`-99.94%`), allocated bytes `4.59 MiB -> 189 KiB` (`-96.0%`),
+    median CPU `224.9 -> 140.6 ns/pkt` (`-37.5%`).
+- **`PrioritizedPacketQueue` (`driscord/pacer_bench.cc`):**
+  - Replaced per-stream `std::deque<QueuedPacket>` with power-of-two `PacketFifo`.
+  - `--verify` is byte-identical (`151,583 B`); median CPU fell `-16.3%` on
+    `voice_only`, `-10.5%` on `camera`, `-8.1%` on `simulcast`, and `-6.3..7.0%`
+    on full pacer controller paths.

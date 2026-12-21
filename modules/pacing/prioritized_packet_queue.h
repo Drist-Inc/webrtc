@@ -114,8 +114,56 @@ class PrioritizedPacketQueue {
     DataSize PacketSize() const;
 
     std::unique_ptr<RtpPacketToSend> packet;
-    Timestamp enqueue_time;
+    Timestamp enqueue_time = Timestamp::MinusInfinity();
     std::list<Timestamp>::iterator enqueue_time_iterator;
+  };
+
+  // Power-of-two ring buffer FIFO for per-priority queued packets. Reuses
+  // storage across bursts instead of allocating/freeing std::deque chunks.
+  class PacketFifo {
+   public:
+    bool empty() const { return size_ == 0; }
+    QueuedPacket& front() { return data_[head_]; }
+    const QueuedPacket& front() const { return data_[head_]; }
+
+    void push_back(QueuedPacket packet) {
+      if (size_ == data_.size()) {
+        size_t new_cap = data_.empty() ? 16 : data_.size() * 2;
+        std::vector<QueuedPacket> grown;
+        grown.reserve(new_cap);
+        for (size_t i = 0; i < size_; ++i) {
+          grown.push_back(std::move(data_[(head_ + i) & mask_]));
+        }
+        grown.resize(new_cap);
+        data_ = std::move(grown);
+        head_ = 0;
+        mask_ = new_cap - 1;
+      }
+      data_[(head_ + size_) & mask_] = std::move(packet);
+      ++size_;
+    }
+
+    void pop_front() {
+      data_[head_].packet.reset();
+      head_ = (head_ + 1) & mask_;
+      --size_;
+      if (size_ == 0) {
+        head_ = 0;
+      }
+    }
+
+    void swap(PacketFifo& other) noexcept {
+      data_.swap(other.data_);
+      std::swap(head_, other.head_);
+      std::swap(size_, other.size_);
+      std::swap(mask_, other.mask_);
+    }
+
+   private:
+    std::vector<QueuedPacket> data_;
+    size_t head_ = 0;
+    size_t size_ = 0;
+    size_t mask_ = 0;
   };
 
   // Class containing packets for an RTP stream.
@@ -141,10 +189,10 @@ class PrioritizedPacketQueue {
     Timestamp LastEnqueueTime() const;
     bool has_keyframe_packets() const { return num_keyframe_packets_ > 0; }
 
-    std::array<std::deque<QueuedPacket>, kNumPriorityLevels> DequeueAll();
+    std::array<PacketFifo, kNumPriorityLevels> DequeueAll();
 
    private:
-    std::deque<QueuedPacket> packets_[kNumPriorityLevels];
+    PacketFifo packets_[kNumPriorityLevels];
     Timestamp last_enqueue_time_;
     int num_keyframe_packets_;
   };

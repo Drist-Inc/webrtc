@@ -27,6 +27,40 @@ def _gn_filter_exclude(var_names: list[str], exclude_var: str, indent: str = "")
     return "\n".join(lines) + "\n"
 
 
+FFMPEG_H274_STUB = """\
+/* Driscord: stub out H.274 film grain synthesis (~684 KiB static .bss unused in WebRTC H.264). */
+#include "libavutil/error.h"
+#include "h274.h"
+
+int ff_h274_apply_film_grain(AVFrame *out, const AVFrame *in,
+                             const AVFilmGrainParams *params) {
+    (void)out;
+    (void)in;
+    (void)params;
+    return AVERROR(ENOSYS);
+}
+
+int ff_h274_hash_init(H274HashContext **c, int type) {
+    (void)type;
+    if (c) *c = NULL;
+    return AVERROR(ENOSYS);
+}
+
+int ff_h274_hash_verify(H274HashContext *c, const H274SEIPictureHash *hash,
+                        const AVFrame *frame, int coded_width, int coded_height) {
+    (void)c;
+    (void)hash;
+    (void)frame;
+    (void)coded_width;
+    (void)coded_height;
+    return AVERROR(ENOSYS);
+}
+
+void ff_h274_hash_freep(H274HashContext **c) {
+    if (c) *c = NULL;
+}
+"""
+
 FFMPEG_FILTER_SNIPPET = (
     "\n# Driscord: keep only H.264 software decode (libavcodec H.264 + libavutil).\n"
     "_driscord_ffmpeg_exclude = [\n"
@@ -148,7 +182,26 @@ def apply(source_dir: Path, state_dir: Path) -> None:
     anchor = 'import("ffmpeg_options.gni")\n'
     if anchor not in ff_text:
         raise SystemExit(f"Unexpected {ff_build_rel}: missing ffmpeg_options.gni import")
-    ff_build.write_text(ff_text.replace(anchor, anchor + FFMPEG_FILTER_SNIPPET, 1))
+    ff_text = ff_text.replace(anchor, anchor + FFMPEG_FILTER_SNIPPET, 1)
+    log_anchor = '    "FFMPEG_CONFIGURATION=NULL",\n'
+    if log_anchor not in ff_text:
+        raise SystemExit(f"Unexpected {ff_build_rel}: missing FFMPEG_CONFIGURATION anchor")
+    ff_text = ff_text.replace(
+        log_anchor,
+        log_anchor + '    "CHROMIUM_NO_LOGGING",\n',
+        1,
+    )
+    ff_build.write_text(ff_text)
+
+    # Stub out H.274 film grain synthesis (~684 KiB static .bss unused in WebRTC H.264).
+    h274_c = backup_file(source_dir, state_dir, "third_party/ffmpeg/libavcodec/h274.c", backed_up)
+    h274_c.write_text(FFMPEG_H274_STUB)
+    h274_h = backup_file(source_dir, state_dir, "third_party/ffmpeg/libavcodec/h274.h", backed_up)
+    h274_h_text = h274_h.read_text()
+    h274_target = "    return model_id == 0 && pix_fmt == AV_PIX_FMT_YUV420P;\n"
+    if h274_target not in h274_h_text:
+        raise SystemExit("Unexpected third_party/ffmpeg/libavcodec/h274.h: missing film grain check")
+    h274_h.write_text(h274_h_text.replace(h274_target, "    (void)model_id; (void)pix_fmt;\n    return 0;\n", 1))
 
     ff_config_root = source_dir / "third_party/ffmpeg/chromium/config/Chrome"
     for codec_list in sorted(ff_config_root.glob("*/*/libavcodec/codec_list.c")):

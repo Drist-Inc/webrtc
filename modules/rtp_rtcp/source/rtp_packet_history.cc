@@ -135,6 +135,11 @@ void RtpPacketHistory::OnPacketSent(std::unique_ptr<RtpPacketToSend> packet,
         packet->Ssrc() == stored->packet_->Ssrc()) {
       RTC_DCHECK_EQ(packet->SequenceNumber(),
                     *packet->retransmitted_sequence_number());
+      if (large_payload_seq_ &&
+          *large_payload_seq_ == stored->packet_->SequenceNumber()) {
+        large_payload_packet_.emplace(*stored->packet_);
+        large_payload_seq_.reset();
+      }
       stored->packet_ = std::move(packet);
     }
     stored->set_send_time(send_time);
@@ -192,13 +197,22 @@ void RtpPacketHistory::PutRtpPacket(std::unique_ptr<RtpPacketToSend> packet,
   RTC_DCHECK(packet_history_[packet_index].packet_ == nullptr);
 
   if (padding_mode_ == PaddingMode::kRecentLargePacket) {
-    if ((!large_payload_packet_ ||
-         packet->payload_size() + kOldPayloadPaddingSizeHysteresis >
-             large_payload_packet_->payload_size() ||
-         IsNewerSequenceNumber(packet->SequenceNumber(),
-                               large_payload_packet_->SequenceNumber() +
-                                   kMaxOldPayloadPaddingSequenceNumber))) {
-      large_payload_packet_.emplace(*packet);
+    const bool has_large =
+        large_payload_seq_.has_value() || large_payload_packet_.has_value();
+    const uint16_t current_large_seq =
+        large_payload_seq_.has_value()
+            ? *large_payload_seq_
+            : (large_payload_packet_ ? large_payload_packet_->SequenceNumber()
+                                     : 0);
+    if (!has_large ||
+        packet->payload_size() + kOldPayloadPaddingSizeHysteresis >
+            large_payload_size_ ||
+        IsNewerSequenceNumber(
+            rtp_seq_no,
+            current_large_seq + kMaxOldPayloadPaddingSequenceNumber)) {
+      large_payload_seq_ = rtp_seq_no;
+      large_payload_size_ = packet->payload_size();
+      large_payload_packet_.reset();
     }
   }
 
@@ -321,25 +335,31 @@ std::unique_ptr<RtpPacketToSend> RtpPacketHistory::GetPayloadPaddingPacket(
   if (mode_ == StorageMode::kDisabled) {
     return nullptr;
   }
-  if (padding_mode_ == PaddingMode::kRecentLargePacket &&
-      large_payload_packet_) {
-    std::unique_ptr<RtpPacketToSend> padding_packet =
-        encapsulate(*large_payload_packet_);
-    if (padding_packet != nullptr) {
-      padding_packet->set_allow_sending(true);
+  if (padding_mode_ == PaddingMode::kRecentLargePacket) {
+    const RtpPacketToSend* large_packet = nullptr;
+    if (large_payload_seq_) {
+      if (StoredPacket* stored = GetStoredPacket(*large_payload_seq_)) {
+        large_packet = stored->packet_.get();
+      }
+    } else if (large_payload_packet_) {
+      large_packet = &(*large_payload_packet_);
     }
-    return padding_packet;
+    if (large_packet != nullptr) {
+      std::unique_ptr<RtpPacketToSend> padding_packet =
+          encapsulate(*large_packet);
+      if (padding_packet != nullptr) {
+        padding_packet->set_allow_sending(true);
+      }
+      return padding_packet;
+    }
   }
 
   StoredPacket* best_packet = nullptr;
-  if (!packet_history_.empty()) {
-    // Pick the last packet.
-    for (auto it = packet_history_.rbegin(); it != packet_history_.rend();
-         ++it) {
-      if (it->packet_ != nullptr) {
-        best_packet = &(*it);
-        break;
-      }
+  for (size_t i = packet_history_.size(); i > 0; --i) {
+    StoredPacket& candidate = packet_history_[i - 1];
+    if (candidate.packet_ != nullptr) {
+      best_packet = &candidate;
+      break;
     }
   }
   if (best_packet == nullptr) {
@@ -385,7 +405,9 @@ void RtpPacketHistory::Clear() {
 }
 
 void RtpPacketHistory::Reset() {
-  packet_history_.clear();
+  packet_history_.Release();
+  large_payload_seq_.reset();
+  large_payload_size_ = 0;
   large_payload_packet_ = std::nullopt;
 }
 
@@ -433,6 +455,11 @@ std::unique_ptr<RtpPacketToSend> RtpPacketHistory::RemovePacket(
   // Move the packet out from the StoredPacket container.
   std::unique_ptr<RtpPacketToSend> rtp_packet =
       std::move(packet_history_[packet_index].packet_);
+  if (rtp_packet && large_payload_seq_ &&
+      rtp_packet->SequenceNumber() == *large_payload_seq_) {
+    large_payload_packet_.emplace(*rtp_packet);
+    large_payload_seq_.reset();
+  }
   if (packet_index == 0) {
     while (!packet_history_.empty() &&
            packet_history_.front().packet_ == nullptr) {

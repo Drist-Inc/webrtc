@@ -110,6 +110,7 @@ class PacketBuffer {
   size_t Index(int64_t seq_num) const { return Index(seq_num, buffer_.size()); }
 
   // buffer_.size() and max_size_ must always be a power of two.
+  const size_t start_buffer_size_;
   const size_t max_size_;
 
   // The fist sequence number currently in the buffer.

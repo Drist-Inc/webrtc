@@ -115,7 +115,7 @@ bool PrioritizedPacketQueue::StreamQueue::HasPacketsAtPrio(
 }
 
 bool PrioritizedPacketQueue::StreamQueue::IsEmpty() const {
-  for (const std::deque<QueuedPacket>& queue : packets_) {
+  for (const PacketFifo& queue : packets_) {
     if (!queue.empty()) {
       return false;
     }
@@ -126,17 +126,17 @@ bool PrioritizedPacketQueue::StreamQueue::IsEmpty() const {
 Timestamp PrioritizedPacketQueue::StreamQueue::LeadingPacketEnqueueTime(
     int priority_level) const {
   RTC_DCHECK(!packets_[priority_level].empty());
-  return packets_[priority_level].begin()->enqueue_time;
+  return packets_[priority_level].front().enqueue_time;
 }
 
 Timestamp PrioritizedPacketQueue::StreamQueue::LastEnqueueTime() const {
   return last_enqueue_time_;
 }
 
-std::array<std::deque<PrioritizedPacketQueue::QueuedPacket>,
+std::array<PrioritizedPacketQueue::PacketFifo,
            PrioritizedPacketQueue::kNumPriorityLevels>
 PrioritizedPacketQueue::StreamQueue::DequeueAll() {
-  std::array<std::deque<QueuedPacket>, kNumPriorityLevels> packets_by_prio;
+  std::array<PacketFifo, kNumPriorityLevels> packets_by_prio;
   for (int i = 0; i < kNumPriorityLevels; ++i) {
     packets_by_prio[i].swap(packets_[i]);
   }
@@ -342,10 +342,10 @@ PrioritizedPacketQueue::RemovePacketsForSsrc(uint32_t ssrc) {
   if (kv != streams_.end()) {
     // Dequeue all packets from the queue for this SSRC.
     StreamQueue& queue = *kv->second;
-    std::array<std::deque<QueuedPacket>, kNumPriorityLevels> packets_by_prio =
+    std::array<PacketFifo, kNumPriorityLevels> packets_by_prio =
         queue.DequeueAll();
     for (int i = 0; i < kNumPriorityLevels; ++i) {
-      std::deque<QueuedPacket>& packet_queue = packets_by_prio[i];
+      PacketFifo& packet_queue = packets_by_prio[i];
       if (packet_queue.empty()) {
         continue;
       }

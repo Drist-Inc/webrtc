@@ -46,7 +46,8 @@ PacketBuffer::Packet::Packet(const RtpPacketReceived& rtp_packet,
 }
 
 PacketBuffer::PacketBuffer(size_t start_buffer_size, size_t max_buffer_size)
-    : max_size_(max_buffer_size),
+    : start_buffer_size_(start_buffer_size),
+      max_size_(max_buffer_size),
       first_seq_num_(0),
       first_packet_received_(false),
       is_cleared_to_first_seq_num_(false),
@@ -182,8 +183,12 @@ void PacketBuffer::ResetSpsPpsIdrIsH264Keyframe() {
 }
 
 void PacketBuffer::ClearInternal() {
-  for (auto& entry : buffer_) {
-    entry = nullptr;
+  if (buffer_.size() > start_buffer_size_) {
+    std::vector<std::unique_ptr<Packet>>(start_buffer_size_).swap(buffer_);
+  } else {
+    for (auto& entry : buffer_) {
+      entry = nullptr;
+    }
   }
 
   first_packet_received_ = false;

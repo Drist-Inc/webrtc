@@ -219,6 +219,10 @@ declare_args() {
   # When set to false, libwebrtc omits modules/video_capture camera backends.
   rtc_include_video_capture = true
 
+  # When set to false, GoogCcNetworkControllerFactory omits the experimental
+  # SCReAM congestion controller.
+  rtc_include_scream_cc = true
+
   # When set to true and in a standalone build, it will undefine UNICODE and
   # _UNICODE (which are always defined globally by the Chromium Windows
   # toolchain).

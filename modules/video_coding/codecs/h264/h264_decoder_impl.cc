@@ -356,6 +356,7 @@ bool H264DecoderImpl::Configure(const Settings& settings) {
 int32_t H264DecoderImpl::Release() {
   av_context_.reset();
   av_frame_.reset();
+  ffmpeg_buffer_pool_.Release();
   return WEBRTC_VIDEO_CODEC_OK;
 }
 

@@ -53,7 +53,7 @@ config("opus_private_config") {
     ]
   }
 
-  if (is_official_build) {
+  if (is_official_build || !is_debug) {
     # Disable assertion messages from ENABLE_HARDENING, saving 16.4 kb.
     defines += [ "CHROMIUM_NO_LOGGING" ]
   }

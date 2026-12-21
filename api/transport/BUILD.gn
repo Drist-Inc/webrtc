@@ -76,19 +76,25 @@ rtc_library("goog_cc") {
     "goog_cc_factory.cc",
     "goog_cc_factory.h",
   ]
+  defines = []
   deps = [
     ":network_control",
     "..:field_trials_view",
     "..:network_state_predictor_api",
     "..:rtp_parameters",
     "../../modules/congestion_controller/goog_cc",
-    "../../modules/congestion_controller/scream:scream_network_controller",
     "../../rtc_base:logging",
     "../../rtc_base/experiments:field_trial_parser",
     "../../rtc_base/system:ignore_warnings",
     "../../rtc_base/system:rtc_export",
     "../units:time_delta",
   ]
+  if (rtc_include_scream_cc) {
+    defines += [ "WEBRTC_INCLUDE_SCREAM_CC=1" ]
+    deps += [ "../../modules/congestion_controller/scream:scream_network_controller" ]
+  } else {
+    defines += [ "WEBRTC_INCLUDE_SCREAM_CC=0" ]
+  }
 }
 
 rtc_source_set("sctp_transport_factory_interface") {

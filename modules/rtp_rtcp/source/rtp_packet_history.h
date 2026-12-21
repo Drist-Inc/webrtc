@@ -13,10 +13,10 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <memory>
 #include <optional>
 #include <span>
+#include <vector>
 
 #include "api/environment/environment.h"
 #include "api/function_view.h"
@@ -217,17 +217,88 @@ class RtpPacketHistory {
   StorageMode mode_ RTC_GUARDED_BY(lock_);
   TimeDelta rtt_ RTC_GUARDED_BY(lock_);
 
-  // Queue of stored packets, ordered by sequence number, with older packets in
-  // the front and new packets being added to the back. Note that there may be
-  // wrap-arounds so the back may have a lower sequence number.
-  // Packets may also be removed out-of-order, in which case there will be
-  // instances of StoredPacket with `packet_` set to nullptr. The first and last
-  // entry in the queue will however always be populated.
-  std::deque<StoredPacket> packet_history_ RTC_GUARDED_BY(lock_);
+  // Power-of-two ring buffer of stored packets, ordered by sequence number,
+  // with older packets at the front and new packets at the back. Reuses slots
+  // in steady state without per-chunk heap allocations.
+  class PacketRing {
+   public:
+    bool empty() const { return size_ == 0; }
+    size_t size() const { return size_; }
+
+    StoredPacket& front() { return data_[head_]; }
+    const StoredPacket& front() const { return data_[head_]; }
+
+    StoredPacket& operator[](size_t index) {
+      return data_[(head_ + index) & mask_];
+    }
+    const StoredPacket& operator[](size_t index) const {
+      return data_[(head_ + index) & mask_];
+    }
+
+    void emplace_back() {
+      EnsureCapacity(size_ + 1);
+      data_[(head_ + size_) & mask_] = StoredPacket();
+      ++size_;
+    }
+
+    void emplace_front() {
+      EnsureCapacity(size_ + 1);
+      head_ = (head_ - 1) & mask_;
+      data_[head_] = StoredPacket();
+      ++size_;
+    }
+
+    void pop_front() {
+      data_[head_] = StoredPacket();
+      head_ = (head_ + 1) & mask_;
+      --size_;
+      if (size_ == 0) {
+        head_ = 0;
+      }
+    }
+
+    void Release() {
+      std::vector<StoredPacket>().swap(data_);
+      head_ = 0;
+      size_ = 0;
+      mask_ = 0;
+    }
+
+   private:
+    void EnsureCapacity(size_t needed) {
+      if (needed <= data_.size()) {
+        return;
+      }
+      size_t new_cap = data_.empty() ? 64 : data_.size() * 2;
+      while (new_cap < needed) {
+        new_cap *= 2;
+      }
+      std::vector<StoredPacket> grown(new_cap);
+      for (size_t i = 0; i < size_; ++i) {
+        grown[i] = std::move(data_[(head_ + i) & mask_]);
+      }
+      data_ = std::move(grown);
+      head_ = 0;
+      mask_ = new_cap - 1;
+    }
+
+    std::vector<StoredPacket> data_;
+    size_t head_ = 0;
+    size_t size_ = 0;
+    size_t mask_ = 0;
+  };
+
+  PacketRing packet_history_ RTC_GUARDED_BY(lock_);
 
   // Total number of packets with inserted.
   uint64_t packets_inserted_ RTC_GUARDED_BY(lock_);
 
+  // For PaddingMode::kRecentLargePacket: track the best recent large packet
+  // by sequence number while it still resides in `packet_history_`, avoiding
+  // per-packet RtpPacketToSend copies on the hot path. `large_payload_packet_`
+  // is materialized only if that packet is evicted or replaced in history.
+  std::optional<uint16_t> large_payload_seq_ RTC_GUARDED_BY(lock_);
+  size_t large_payload_size_ RTC_GUARDED_BY(lock_) = 0;
   std::optional<RtpPacketToSend> large_payload_packet_ RTC_GUARDED_BY(lock_);
 };
 }  // namespace webrtc

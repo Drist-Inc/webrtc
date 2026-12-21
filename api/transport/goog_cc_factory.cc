@@ -21,13 +21,16 @@
 #include "api/transport/network_control.h"
 #include "api/units/time_delta.h"
 #include "modules/congestion_controller/goog_cc/goog_cc_network_control.h"
-#include "modules/congestion_controller/scream/scream_network_controller.h"
+#if WEBRTC_INCLUDE_SCREAM_CC
+#include "modules/congestion_controller/scream/scream_network_controller.h"  // nogncheck
+#endif
 #include "rtc_base/experiments/field_trial_parser.h"
 #include "rtc_base/logging.h"
 #include "rtc_base/system/ignore_warnings.h"
 
 namespace webrtc {
 
+#if WEBRTC_INCLUDE_SCREAM_CC
 namespace {
 
 // If field trial value of the key WebRTC-Bwe-ScreamV2 contain:
@@ -54,6 +57,7 @@ Mode ParseMode(const FieldTrialsView& field_trials) {
 }
 
 }  // namespace
+#endif
 
 GoogCcNetworkControllerFactory::GoogCcNetworkControllerFactory(
     GoogCcFactoryConfig config)
@@ -79,12 +83,14 @@ GoogCcNetworkControllerFactory::Create(NetworkControllerConfig config) {
     feedback_type = RtcpFeedbackType::CCFB;
   }
   RTC_POP_IGNORING_WDEPRECATED_DECLARATIONS()
+#if WEBRTC_INCLUDE_SCREAM_CC
   Mode mode = ParseMode(config.env.field_trials());
   if (mode == Mode::kScreamWithTwccOrRfc8888 ||
       (mode == Mode::kScreamWithRfc8888 &&
        feedback_type == RtcpFeedbackType::CCFB)) {
     return std::make_unique<ScreamNetworkController>(config);
   }
+#endif
   goog_cc_config.feedback_type = feedback_type;
   return std::make_unique<GoogCcNetworkController>(config,
                                                    std::move(goog_cc_config));

@@ -360,6 +360,7 @@ rtc_use_h265=false
 rtc_libvpx_build_vp9=false
 rtc_include_legacy_audio_codecs=false
 rtc_include_video_capture=false
+rtc_include_scream_cc=false
 rtc_disable_trace_events=true
 rtc_disable_metrics=true
 rtc_rust=false
