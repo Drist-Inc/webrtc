@@ -673,8 +673,6 @@ void MatchedFilter::Update(const DownsampledRenderBuffer& render_buffer,
   float winner_error_sum = error_sum_anchor;
   winner_lag_ = std::nullopt;
   reported_lag_estimate_ = std::nullopt;
-  size_t alignment_shift = 0;
-  std::optional<size_t> previous_lag_estimate;
   const int num_filters = static_cast<int>(filters_.size());
   int winner_index = -1;
   for (int n = 0; n < num_filters; ++n) {
@@ -683,6 +681,7 @@ void MatchedFilter::Update(const DownsampledRenderBuffer& render_buffer,
     const bool compute_pre_echo =
         detect_pre_echo_ && n == last_detected_best_lag_filter_;
 
+    const size_t alignment_shift = n * filter_intra_lag_shift_;
     size_t x_start_index =
         (render_buffer.read + alignment_shift + sub_block_size_ - 1) %
         render_buffer.buffer.size();
@@ -717,35 +716,30 @@ void MatchedFilter::Update(const DownsampledRenderBuffer& render_buffer,
                           instantaneous_accumulated_error_);
     }
 
-    // Estimate the lag in the matched filter as the distance to the portion in
-    // the filter that contributes the most to the matched filter output. This
-    // is detected as the peak of the matched filter.
-    const size_t lag_estimate = MaxSquarePeakIndex(filters_[n]);
-    const bool reliable =
-        lag_estimate > 2 && lag_estimate < (filters_[n].size() - 10) &&
-        error_sum < matching_filter_threshold_ * error_sum_anchor;
-
-    // Find the best estimate
-    const size_t lag = lag_estimate + alignment_shift;
-    if (filters_updated && reliable && error_sum < winner_error_sum) {
-      winner_error_sum = error_sum;
-      winner_index = n;
-      // In case that 2 matched filters return the same winner candidate
-      // (overlap region), the one with the smaller index is chosen in order
-      // to search for pre-echoes.
-      if (previous_lag_estimate && previous_lag_estimate == lag) {
-        winner_lag_ = previous_lag_estimate;
-        winner_index = n - 1;
-      } else {
-        winner_lag_ = lag;
+    // Search for a peak only if this filter can improve the estimate.
+    if (filters_updated && error_sum < winner_error_sum &&
+        error_sum < matching_filter_threshold_ * error_sum_anchor) {
+      const size_t peak = MaxSquarePeakIndex(filters_[n]);
+      if (peak > 2 && peak < filters_[n].size() - 10) {
+        winner_error_sum = error_sum;
+        winner_index = n;
+        winner_lag_ = peak + alignment_shift;
       }
     }
-    previous_lag_estimate = lag;
-    alignment_shift += filter_intra_lag_shift_;
   }
 
   if (winner_index != -1) {
     RTC_DCHECK(winner_lag_.has_value());
+    // In the overlap region, prefer the preceding filter for pre-echo search
+    // if it has the same peak. Only the final winner needs this check.
+    if (winner_index > 0) {
+      const size_t previous = winner_index - 1;
+      const size_t offset = previous * filter_intra_lag_shift_;
+      if (*winner_lag_ - offset < filters_[previous].size() &&
+          *winner_lag_ - offset == MaxSquarePeakIndex(filters_[previous])) {
+        --winner_index;
+      }
+    }
     reported_lag_estimate_ =
         LagEstimate(winner_lag_.value(), /*pre_echo_lag=*/winner_lag_.value());
     if (detect_pre_echo_ && last_detected_best_lag_filter_ == winner_index) {
@@ -793,6 +787,9 @@ void MatchedFilter::LogFilterProperties(int /* sample_rate_hz */,
 }
 
 void MatchedFilter::Dump() {
+  if (!ApmDataDumper::IsAvailable()) {
+    return;
+  }
   for (size_t n = 0; n < filters_.size(); ++n) {
     const size_t lag_estimate = MaxSquarePeakIndex(filters_[n]);
     std::string dumper_filter = "aec3_correlator_" + std::to_string(n) + "_h";

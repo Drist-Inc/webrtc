@@ -122,6 +122,11 @@ void MatchedFilterLagAggregator::HighestPeakAggregator::Aggregate(int lag) {
   RTC_DCHECK_LE(0, histogram_data_[histogram_data_index_]);
   ++histogram_[histogram_data_[histogram_data_index_]];
   histogram_data_index_ = (histogram_data_index_ + 1) % histogram_data_.size();
+  // A strict majority is the unique peak, even during histogram warm-up.
+  if (histogram_[lag] > static_cast<int>(histogram_data_.size() / 2)) {
+    candidate_ = lag;
+    return;
+  }
   candidate_ =
       std::distance(histogram_.begin(),
                     std::max_element(histogram_.begin(), histogram_.end()));

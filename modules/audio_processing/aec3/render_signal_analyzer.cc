@@ -82,6 +82,11 @@ void IdentifyStrongNarrowBandComponent(const RenderBuffer& render_buffer,
         static_cast<int>(std::max_element(X2_latest.begin(), X2_latest.end()) -
                          X2_latest.begin());
 
+    const float peak_level = X2_latest[peak_bin];
+    if (peak_bin == 0 || !(peak_level > max_peak_level)) {
+      continue;
+    }
+
     // Compute the level around the peak.
     float non_peak_power = 0.f;
     for (int k = std::max(0, peak_bin - 14); k < peak_bin - 4; ++k) {
@@ -91,6 +96,10 @@ void IdentifyStrongNarrowBandComponent(const RenderBuffer& render_buffer,
          k < std::min(peak_bin + 15, static_cast<int>(kFftLengthBy2Plus1));
          ++k) {
       non_peak_power = std::max(X2_latest[k], non_peak_power);
+    }
+
+    if (!(peak_level > 100 * non_peak_power)) {
+      continue;
     }
 
     // Assess the render signal strength.
@@ -107,15 +116,10 @@ void IdentifyStrongNarrowBandComponent(const RenderBuffer& render_buffer,
                                 fabs(*result1.first), fabs(*result1.second))));
     }
 
-    // Detect whether the spectral peak has as strong narrowband nature.
-    const float peak_level = X2_latest[peak_bin];
-    if (peak_bin > 0 && max_abs > 100 && peak_level > 100 * non_peak_power) {
-      // Store the strongest peak across channels.
-      if (peak_level > max_peak_level) {
-        max_peak_level = peak_level;
-        *narrow_peak_band = peak_bin;
-        *narrow_peak_counter = 0;
-      }
+    if (max_abs > 100) {
+      max_peak_level = peak_level;
+      *narrow_peak_band = peak_bin;
+      *narrow_peak_counter = 0;
     }
   }
 }

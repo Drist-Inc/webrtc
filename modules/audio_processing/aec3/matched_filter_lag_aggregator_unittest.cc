@@ -28,6 +28,25 @@ constexpr size_t kNumLagsBeforeDetection = 26;
 
 }  // namespace
 
+TEST(MatchedFilterLagAggregator, EarliestPeakWinsTieUntilStrictMajority) {
+  ApmDataDumper data_dumper(0);
+  EchoCanceller3Config config;
+  config.delay.delay_headroom_samples = 0;
+  MatchedFilterLagAggregator aggregator(&data_dumper, /*max_filter_lag=*/100,
+                                        config.delay);
+
+  // Fill the 250-entry window with two equally frequent delays.
+  for (int i = 0; i < 125; ++i) {
+    aggregator.Aggregate(MatchedFilter::LagEstimate(10, 10));
+  }
+  for (int i = 0; i < 125; ++i) {
+    aggregator.Aggregate(MatchedFilter::LagEstimate(20, 20));
+  }
+  EXPECT_EQ(10, aggregator.GetDelayAtHighestPeak());
+  aggregator.Aggregate(MatchedFilter::LagEstimate(20, 20));
+  EXPECT_EQ(20, aggregator.GetDelayAtHighestPeak());
+}
+
 // Verifies that varying lag estimates causes lag estimates to not be deemed
 // reliable.
 TEST(MatchedFilterLagAggregator,

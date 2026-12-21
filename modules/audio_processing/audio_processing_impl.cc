@@ -1127,33 +1127,12 @@ void AudioProcessingImpl::QueueNonbandedRenderAudio(AudioBuffer* audio) {
 }
 
 void AudioProcessingImpl::AllocateRenderQueue() {
-  const size_t new_agc_render_queue_element_max_size =
-      std::max(static_cast<size_t>(1), kMaxAllowedValuesOfSamplesPerBand);
+  if (agc_render_signal_queue_) {
+    agc_render_signal_queue_->Clear();
+  }
 
   const size_t new_red_render_queue_element_max_size =
       std::max(static_cast<size_t>(1), kMaxAllowedValuesOfSamplesPerFrame);
-
-  // Reallocate the queues if the queue item sizes are too small to fit the
-  // data to put in the queues.
-
-  if (agc_render_queue_element_max_size_ <
-      new_agc_render_queue_element_max_size) {
-    agc_render_queue_element_max_size_ = new_agc_render_queue_element_max_size;
-
-    std::vector<int16_t> template_queue_element(
-        agc_render_queue_element_max_size_);
-
-    agc_render_signal_queue_.reset(
-        new SwapQueue<std::vector<int16_t>, RenderQueueItemVerifier<int16_t>>(
-            kMaxNumFramesToBuffer, template_queue_element,
-            RenderQueueItemVerifier<int16_t>(
-                agc_render_queue_element_max_size_)));
-
-    agc_render_queue_buffer_.resize(agc_render_queue_element_max_size_);
-    agc_capture_queue_buffer_.resize(agc_render_queue_element_max_size_);
-  } else {
-    agc_render_signal_queue_->Clear();
-  }
 
   if (submodules_.echo_detector) {
     if (red_render_queue_element_max_size_ <
@@ -1184,7 +1163,7 @@ void AudioProcessingImpl::EmptyQueuedRenderAudio() {
 }
 
 void AudioProcessingImpl::EmptyQueuedRenderAudioLocked() {
-  if (submodules_.gain_control) {
+  if (submodules_.gain_control && agc_render_signal_queue_) {
     while (agc_render_signal_queue_->Remove(&agc_capture_queue_buffer_)) {
       submodules_.gain_control->ProcessRenderAudio(agc_capture_queue_buffer_);
     }
@@ -1265,6 +1244,7 @@ int AudioProcessingImpl::ProcessCaptureStreamLocked() {
         *capture_buffer);
   }
 
+#if RTC_METRICS_ENABLED
   capture_input_rms_.Analyze(std::span<const float>(
       capture_buffer->channels_const()[0],
       capture_nonlocked_.capture_processing_format.num_frames()));
@@ -1282,6 +1262,7 @@ int AudioProcessingImpl::ProcessCaptureStreamLocked() {
     applied_input_volume_stats_reporter_.UpdateStatistics(
         *capture_.applied_input_volume);
   }
+#endif
 
   if (submodules_.echo_controller) {
     // Determine if the echo path gain has changed by checking all the gains
@@ -1436,6 +1417,7 @@ int AudioProcessingImpl::ProcessCaptureStreamLocked() {
       submodules_.capture_post_processor->Process(capture_buffer);
     }
 
+#if RTC_METRICS_ENABLED
     capture_output_rms_.Analyze(std::span<const float>(
         capture_buffer->channels_const()[0],
         capture_nonlocked_.capture_processing_format.num_frames()));
@@ -1447,6 +1429,7 @@ int AudioProcessingImpl::ProcessCaptureStreamLocked() {
       RTC_HISTOGRAM_COUNTS_LINEAR("WebRTC.Audio.ApmCaptureOutputLevelPeakRms",
                                   levels.peak, 1, RmsLevel::kMinLevelDb, 64);
     }
+#endif
 
     // Compute echo-detector stats.
     if (submodules_.echo_detector) {
@@ -1470,10 +1453,12 @@ int AudioProcessingImpl::ProcessCaptureStreamLocked() {
   stats_reporter_.UpdateStatistics(capture_.stats);
 
   UpdateRecommendedInputVolumeLocked();
+#if RTC_METRICS_ENABLED
   if (capture_.recommended_input_volume.has_value()) {
     recommended_input_volume_stats_reporter_.UpdateStatistics(
         *capture_.recommended_input_volume);
   }
+#endif
 
   if (submodules_.capture_levels_adjuster) {
     submodules_.capture_levels_adjuster->ApplyPostLevelAdjustment(
@@ -1938,6 +1923,19 @@ void AudioProcessingImpl::InitializeGainController1() {
   submodules_.gain_control->Initialize(num_proc_channels(),
                                        proc_sample_rate_hz());
   if (!config_.gain_controller1.analog_gain_controller.enabled) {
+    // Only legacy AGC1 consumes render audio. ApplyConfig can switch to it
+    // without reinitializing the streams.
+    if (!agc_render_signal_queue_) {
+      agc_render_queue_element_max_size_ = kMaxAllowedValuesOfSamplesPerBand;
+      agc_render_signal_queue_ = std::make_unique<
+          SwapQueue<std::vector<int16_t>, RenderQueueItemVerifier<int16_t>>>(
+          kMaxNumFramesToBuffer,
+          std::vector<int16_t>(agc_render_queue_element_max_size_),
+          RenderQueueItemVerifier<int16_t>(agc_render_queue_element_max_size_));
+      agc_render_queue_buffer_.resize(agc_render_queue_element_max_size_);
+      agc_capture_queue_buffer_.resize(agc_render_queue_element_max_size_);
+    }
+
     int error = submodules_.gain_control->set_mode(
         Agc1ConfigModeToInterfaceMode(config_.gain_controller1.mode));
     RTC_DCHECK_EQ(kNoError, error);
