@@ -80,46 +80,111 @@ void SendDelayStats::OnSendPacket(uint16_t packet_id,
   Timestamp now = clock_->CurrentTime();
   RemoveOld(now);
 
-  if (packets_.size() > kMaxPacketMapSize) {
+  if (live_packets_ > kMaxPacketMapSize) {
     ++num_skipped_packets_;
     return;
   }
+  if (packets_.empty()) {
+    packets_.resize(32);
+    head_ = 0;
+    tail_ = 0;
+  }
+  // If an existing entry has the same `packet_id`, keep the original entry
+  // (matching std::map::emplace semantics).
+  const size_t mask = packets_.size() - 1;
+  for (size_t i = head_; i != tail_; i = (i + 1) & mask) {
+    if (packets_[i].occupied && packets_[i].packet_id == packet_id) {
+      return;
+    }
+  }
+  size_t next_tail = (tail_ + 1) & mask;
+  if (next_tail == head_) {
+    // Compact live entries; grow only if live_packets_ fills more than half.
+    size_t new_cap =
+        (live_packets_ * 2 >= packets_.size()) ? packets_.size() * 2 : packets_.size();
+    std::vector<Packet> compacted(new_cap);
+    size_t dst = 0;
+    for (size_t i = head_; i != tail_; i = (i + 1) & mask) {
+      if (packets_[i].occupied) {
+        compacted[dst++] = packets_[i];
+      }
+    }
+    packets_ = std::move(compacted);
+    head_ = 0;
+    tail_ = dst;
+    next_tail = (tail_ + 1) & (packets_.size() - 1);
+  }
   // `send_delay_counters_` is an std::map - adding new entries doesn't
   // invalidate existent iterators, and it has pointer stability for values.
-  // Entries are never remove from the `send_delay_counters_`.
-  // Thus memorizing pointer to the AvgCounter is safe.
-  packets_.emplace(packet_id, Packet{.send_delay = &it->second,
-                                     .capture_time = capture_time,
-                                     .send_time = now});
+  // Entries are never removed from `send_delay_counters_`.
+  packets_[tail_] = Packet{.packet_id = packet_id,
+                           .occupied = true,
+                           .send_delay = &it->second,
+                           .capture_time = capture_time,
+                           .send_time = now};
+  tail_ = next_tail;
+  ++live_packets_;
 }
 
 bool SendDelayStats::OnSentPacket(int packet_id, Timestamp time) {
   RTC_DCHECK_RUN_ON(&worker_sequence_checker_);
   // Packet leaving socket.
-  if (packet_id == -1)
+  if (packet_id == -1 || live_packets_ == 0)
     return false;
 
-  auto it = packets_.find(packet_id);
-  if (it == packets_.end())
-    return false;
+  const uint16_t id = static_cast<uint16_t>(packet_id);
+  const size_t mask = packets_.size() - 1;
+  for (size_t i = head_; i != tail_; i = (i + 1) & mask) {
+    Packet& p = packets_[i];
+    if (p.occupied && p.packet_id == id) {
+      // TODO(asapersson): Remove SendSideDelayUpdated(), use capture -> sent.
+      // Elapsed time from send (to transport) -> sent (leaving socket).
+      TimeDelta diff = time - p.send_time;
+      p.send_delay->Add(diff.ms());
+      p.occupied = false;
+      --live_packets_;
+      if (i == head_) {
+        AdvanceHead();
+      }
+      return true;
+    }
+  }
+  return false;
+}
 
-  // TODO(asapersson): Remove SendSideDelayUpdated(), use capture -> sent.
-  // Elapsed time from send (to transport) -> sent (leaving socket).
-  TimeDelta diff = time - it->second.send_time;
-  it->second.send_delay->Add(diff.ms());
-  packets_.erase(it);
-  return true;
+void SendDelayStats::AdvanceHead() {
+  if (live_packets_ == 0) {
+    head_ = 0;
+    tail_ = 0;
+    return;
+  }
+  const size_t mask = packets_.size() - 1;
+  while (head_ != tail_ && !packets_[head_].occupied) {
+    head_ = (head_ + 1) & mask;
+  }
 }
 
 void SendDelayStats::RemoveOld(Timestamp now) {
   RTC_DCHECK_RUN_ON(&worker_sequence_checker_);
-  while (!packets_.empty()) {
-    auto it = packets_.begin();
-    if (now - it->second.capture_time < kMaxSentPacketDelay)
+  if (live_packets_ == 0)
+    return;
+  const size_t mask = packets_.size() - 1;
+  while (head_ != tail_) {
+    Packet& p = packets_[head_];
+    if (!p.occupied) {
+      head_ = (head_ + 1) & mask;
+      continue;
+    }
+    if (now - p.capture_time < kMaxSentPacketDelay)
       break;
-
-    packets_.erase(it);
+    p.occupied = false;
+    --live_packets_;
     ++num_old_packets_;
+    head_ = (head_ + 1) & mask;
+  }
+  if (live_packets_ == 0) {
+    head_ = 0;
+    tail_ = 0;
   }
 }
 

@@ -15,6 +15,7 @@
 #include <stdint.h>
 
 #include <map>
+#include <vector>
 
 #include "api/sequence_checker.h"
 #include "api/units/timestamp.h"
@@ -44,27 +45,29 @@ class SendDelayStats {
   void OnSendPacket(uint16_t packet_id, Timestamp capture_time, uint32_t ssrc);
 
  private:
-  // Map holding sent packets (mapped by sequence number).
-  struct SequenceNumberOlderThan {
-    bool operator()(uint16_t seq1, uint16_t seq2) const {
-      return IsNewerSequenceNumber(seq2, seq1);
-    }
-  };
   struct Packet {
-    AvgCounter* send_delay;
-    Timestamp capture_time;
-    Timestamp send_time;
+    uint16_t packet_id = 0;
+    bool occupied = false;
+    AvgCounter* send_delay = nullptr;
+    Timestamp capture_time = Timestamp::MinusInfinity();
+    Timestamp send_time = Timestamp::MinusInfinity();
   };
 
   void UpdateHistograms();
   void RemoveOld(Timestamp now) RTC_RUN_ON(worker_sequence_checker_);
+  void AdvanceHead() RTC_RUN_ON(worker_sequence_checker_);
 
   Clock* const clock_;
 
   RTC_NO_UNIQUE_ADDRESS SequenceChecker worker_sequence_checker_;
 
-  std::map<uint16_t, Packet, SequenceNumberOlderThan> packets_
-      RTC_GUARDED_BY(worker_sequence_checker_);
+  // Flat ring buffer of in-flight video packets (typically 0..4 entries
+  // between OnSendPacket and OnSentPacket). Eliminates per-packet std::map
+  // allocations on every sent video RTP packet.
+  std::vector<Packet> packets_ RTC_GUARDED_BY(worker_sequence_checker_);
+  size_t head_ RTC_GUARDED_BY(worker_sequence_checker_) = 0;
+  size_t tail_ RTC_GUARDED_BY(worker_sequence_checker_) = 0;
+  size_t live_packets_ RTC_GUARDED_BY(worker_sequence_checker_) = 0;
   size_t num_old_packets_ RTC_GUARDED_BY(worker_sequence_checker_);
   size_t num_skipped_packets_ RTC_GUARDED_BY(worker_sequence_checker_);
 

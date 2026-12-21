@@ -16,7 +16,6 @@
 #include <array>
 #include <cstdint>
 #include <deque>
-#include <list>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -115,7 +114,7 @@ class PrioritizedPacketQueue {
 
     std::unique_ptr<RtpPacketToSend> packet;
     Timestamp enqueue_time = Timestamp::MinusInfinity();
-    std::list<Timestamp>::iterator enqueue_time_iterator;
+    Timestamp raw_enqueue_time = Timestamp::MinusInfinity();
   };
 
   // Power-of-two ring buffer FIFO for per-priority queued packets. Reuses
@@ -186,6 +185,7 @@ class PrioritizedPacketQueue {
     bool HasPacketsAtPrio(int priority_level) const;
     bool IsEmpty() const;
     Timestamp LeadingPacketEnqueueTime(int priority_level) const;
+    Timestamp LeadingPacketRawEnqueueTime(int priority_level) const;
     Timestamp LastEnqueueTime() const;
     bool has_keyframe_packets() const { return num_keyframe_packets_ > 0; }
 
@@ -239,11 +239,6 @@ class PrioritizedPacketQueue {
 
   // The first index into `stream_by_prio_` that is non-empty.
   int top_active_prio_level_;
-
-  // Ordered list of enqueue times. Additions are always increasing and added to
-  // the end. QueuedPacket instances have a iterators into this list for fast
-  // removal.
-  std::list<Timestamp> enqueue_times_;
 };
 
 }  // namespace webrtc

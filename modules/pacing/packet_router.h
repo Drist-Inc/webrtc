@@ -18,11 +18,11 @@
 #include <list>
 #include <memory>
 #include <optional>
-#include <set>
 #include <span>
 #include <unordered_map>
 #include <vector>
 
+#include "absl/container/inlined_vector.h"
 #include "absl/functional/any_invocable.h"
 #include "api/sequence_checker.h"
 #include "api/transport/network_types.h"
@@ -138,7 +138,7 @@ class PacketRouter : public PacingController::PacketSender {
 
   std::vector<std::unique_ptr<RtpPacketToSend>> pending_fec_packets_
       RTC_GUARDED_BY(thread_checker_);
-  std::set<RtpRtcpInterface*> modules_used_in_current_batch_
+  absl::InlinedVector<RtpRtcpInterface*, 8> modules_used_in_current_batch_
       RTC_GUARDED_BY(thread_checker_);
 };
 }  // namespace webrtc

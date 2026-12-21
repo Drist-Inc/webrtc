@@ -225,7 +225,11 @@ void PacketRouter::SendPacket(std::unique_ptr<RtpPacketToSend> packet,
   }
 
   rtp_module->SendPacket(std::move(packet), cluster_info);
-  modules_used_in_current_batch_.insert(rtp_module);
+  if (std::find(modules_used_in_current_batch_.begin(),
+                modules_used_in_current_batch_.end(),
+                rtp_module) == modules_used_in_current_batch_.end()) {
+    modules_used_in_current_batch_.push_back(rtp_module);
+  }
 
   // Sending succeeded.
   if (rtp_module->SupportsRtxPayloadPadding()) {

@@ -60,57 +60,51 @@ class MinMax {
 void InFlightBytesTracker::AddInFlightPacketBytes(
     const PacketFeedback& packet) {
   RTC_DCHECK(packet.sent.send_time.IsFinite());
-  auto it = in_flight_data_.find(packet.network_route);
-  if (it != in_flight_data_.end()) {
-    it->second += packet.sent.size;
-  } else {
-    in_flight_data_.insert({packet.network_route, packet.sent.size});
+  for (auto& entry : in_flight_data_) {
+    if (RoutesMatch(entry.first, packet.network_route)) {
+      entry.second += packet.sent.size;
+      return;
+    }
   }
+  in_flight_data_.emplace_back(packet.network_route, packet.sent.size);
 }
 
 void InFlightBytesTracker::RemoveInFlightPacketBytes(
     const PacketFeedback& packet) {
   if (packet.sent.send_time.IsInfinite())
     return;
-  auto it = in_flight_data_.find(packet.network_route);
-  if (it != in_flight_data_.end()) {
-    RTC_DCHECK_GE(it->second, packet.sent.size);
-    it->second -= packet.sent.size;
-    if (it->second.IsZero())
-      in_flight_data_.erase(it);
+  for (size_t i = 0; i < in_flight_data_.size(); ++i) {
+    if (RoutesMatch(in_flight_data_[i].first, packet.network_route)) {
+      RTC_DCHECK_GE(in_flight_data_[i].second, packet.sent.size);
+      in_flight_data_[i].second -= packet.sent.size;
+      if (in_flight_data_[i].second.IsZero()) {
+        in_flight_data_[i] = in_flight_data_.back();
+        in_flight_data_.pop_back();
+      }
+      return;
+    }
   }
 }
 
 DataSize InFlightBytesTracker::GetOutstandingData(
     const NetworkRoute& network_route) const {
-  auto it = in_flight_data_.find(network_route);
-  if (it != in_flight_data_.end()) {
-    return it->second;
-  } else {
-    return DataSize::Zero();
+  for (const auto& entry : in_flight_data_) {
+    if (RoutesMatch(entry.first, network_route)) {
+      return entry.second;
+    }
   }
+  return DataSize::Zero();
 }
 
-// Comparator for consistent map with NetworkRoute as key.
-bool InFlightBytesTracker::NetworkRouteComparator::operator()(
-    const NetworkRoute& a,
-    const NetworkRoute& b) const {
-  if (a.local.network_id() != b.local.network_id())
-    return a.local.network_id() < b.local.network_id();
-  if (a.remote.network_id() != b.remote.network_id())
-    return a.remote.network_id() < b.remote.network_id();
-
-  if (a.local.adapter_id() != b.local.adapter_id())
-    return a.local.adapter_id() < b.local.adapter_id();
-  if (a.remote.adapter_id() != b.remote.adapter_id())
-    return a.remote.adapter_id() < b.remote.adapter_id();
-
-  if (a.local.uses_turn() != b.local.uses_turn())
-    return a.local.uses_turn() < b.local.uses_turn();
-  if (a.remote.uses_turn() != b.remote.uses_turn())
-    return a.remote.uses_turn() < b.remote.uses_turn();
-
-  return a.connected < b.connected;
+bool InFlightBytesTracker::RoutesMatch(const NetworkRoute& a,
+                                       const NetworkRoute& b) {
+  return a.local.network_id() == b.local.network_id() &&
+         a.remote.network_id() == b.remote.network_id() &&
+         a.local.adapter_id() == b.local.adapter_id() &&
+         a.remote.adapter_id() == b.remote.adapter_id() &&
+         a.local.uses_turn() == b.local.uses_turn() &&
+         a.remote.uses_turn() == b.remote.uses_turn() &&
+         a.connected == b.connected;
 }
 
 TransportFeedbackAdapter::TransportFeedbackAdapter() = default;
@@ -124,17 +118,16 @@ void TransportFeedbackAdapter::AddPacket(const RtpPacketToSend& packet_to_send,
       packet_to_send.transport_sequence_number().value_or(0);
 
   while (!history_.empty() &&
-         creation_time - history_.begin()->second.creation_time >
+         creation_time - history_.Oldest().creation_time >
              kSendTimeHistoryWindow) {
     // TODO(sprang): Warn if erasing (too many) old items?
-    if (history_.begin()->second.sent.sequence_number > last_ack_seq_num_)
-      in_flight_.RemoveInFlightPacketBytes(history_.begin()->second);
+    const PacketFeedback& packet = history_.Oldest();
+    if (packet.sent.sequence_number > last_ack_seq_num_)
+      in_flight_.RemoveInFlightPacketBytes(packet);
 
-    const PacketFeedback& packet = history_.begin()->second;
     rtp_to_transport_sequence_number_.erase(
-        {.ssrc = packet.ssrc,
-         .rtp_sequence_number = packet.rtp_sequence_number});
-    history_.erase(history_.begin());
+        MakeRtpKey(packet.ssrc, packet.rtp_sequence_number));
+    history_.PopOldest();
   }
 
   if (highest_added_seq_num_.has_value() &&
@@ -143,10 +136,10 @@ void TransportFeedbackAdapter::AddPacket(const RtpPacketToSend& packet_to_send,
     // retransmission reusing its original sequence number). Mark any matching
     // entry still in `history_` as ambiguous without re-inserting into
     // `history_` or advancing/rewinding `seq_num_unwrapper_`.
-    if (auto it = history_.find(transport_seq_num);
-        it != history_.end() && it->second.ssrc == packet_to_send.Ssrc() &&
-        it->second.rtp_sequence_number == packet_to_send.SequenceNumber()) {
-      it->second.ambiguous_receive_time = true;
+    if (PacketFeedback* existing = history_.Find(transport_seq_num);
+        existing != nullptr && existing->ssrc == packet_to_send.Ssrc() &&
+        existing->rtp_sequence_number == packet_to_send.SequenceNumber()) {
+      existing->ambiguous_receive_time = true;
     }
     return;
   }
@@ -177,15 +170,12 @@ void TransportFeedbackAdapter::AddPacket(const RtpPacketToSend& packet_to_send,
   // ambiguous, since it is not specified which of the two packets was
   // received.
   auto [it, inserted] = rtp_to_transport_sequence_number_.emplace(
-      SsrcAndRtpSequencenumber(
-          {.ssrc = feedback.ssrc,
-           .rtp_sequence_number = feedback.rtp_sequence_number}),
+      MakeRtpKey(feedback.ssrc, feedback.rtp_sequence_number),
       feedback.sent.sequence_number);
   if (!inserted) {
     feedback.ambiguous_receive_time = true;
-    auto prev_it = history_.find(it->second);
-    if (prev_it != history_.end()) {
-      prev_it->second.ambiguous_receive_time = true;
+    if (PacketFeedback* prev = history_.Find(it->second)) {
+      prev->ambiguous_receive_time = true;
     }
   } else if (feedback.is_retransmission &&
              (!packet_to_send.original_ssrc().has_value() ||
@@ -196,7 +186,8 @@ void TransportFeedbackAdapter::AddPacket(const RtpPacketToSend& packet_to_send,
     // history).
     feedback.ambiguous_receive_time = true;
   }
-  history_.emplace(feedback.sent.sequence_number, feedback);
+  const int64_t seq_key = feedback.sent.sequence_number;
+  history_.InsertMonotonic(seq_key, std::move(feedback));
 }
 
 std::optional<SentPacket> TransportFeedbackAdapter::ProcessSentPacket(
@@ -206,9 +197,8 @@ std::optional<SentPacket> TransportFeedbackAdapter::ProcessSentPacket(
   if (sent_packet.info.included_in_feedback || sent_packet.packet_id != -1) {
     int64_t unwrapped_seq_num =
         seq_num_unwrapper_.PeekUnwrap(sent_packet.packet_id);
-    auto it = history_.find(unwrapped_seq_num);
-    if (it != history_.end()) {
-      bool packet_retransmit = it->second.sent.send_time.IsFinite();
+    if (PacketFeedback* entry = history_.Find(unwrapped_seq_num)) {
+      bool packet_retransmit = entry->sent.send_time.IsFinite();
       if (packet_retransmit) {
         // A retransmission that reuses the original transport sequence number
         // (i.e. a non-RTX retransmission). Preserve the original `send_time` in
@@ -217,20 +207,20 @@ std::optional<SentPacket> TransportFeedbackAdapter::ProcessSentPacket(
         // `data_in_flight` may be too low while they are in flight.
         return std::nullopt;
       }
-      it->second.sent.send_time = send_time;
+      entry->sent.send_time = send_time;
       last_send_time_ = std::max(last_send_time_, send_time);
       if (!pending_untracked_size_.IsZero()) {
         if (send_time < last_untracked_send_time_)
           RTC_LOG(LS_WARNING)
               << "appending acknowledged data for out of order packet. (Diff: "
               << ToString(last_untracked_send_time_ - send_time) << " ms.)";
-        it->second.sent.prior_unacked_data += pending_untracked_size_;
+        entry->sent.prior_unacked_data += pending_untracked_size_;
         pending_untracked_size_ = DataSize::Zero();
       }
-      if (it->second.sent.sequence_number > last_ack_seq_num_)
-        in_flight_.AddInFlightPacketBytes(it->second);
-      it->second.sent.data_in_flight = GetOutstandingData();
-      return it->second.sent;
+      if (entry->sent.sequence_number > last_ack_seq_num_)
+        in_flight_.AddInFlightPacketBytes(*entry);
+      entry->sent.data_in_flight = GetOutstandingData();
+      return entry->sent;
     }
   } else if (sent_packet.info.included_in_allocation) {
     if (send_time < last_send_time_) {
@@ -435,25 +425,24 @@ TransportFeedbackAdapter::ProcessCongestionControlFeedback(
   // as reported packets, but that are not mentioned in the report.
   // Code below relies on the fact that received packets are already erased from
   // the `history_`.
-  if (sequence_number_in_report.has_value()) {
-    auto begin = history_.lower_bound(sequence_number_in_report->minimum());
-    auto end = history_.upper_bound(sequence_number_in_report->maximum());
-    for (auto it = begin; it != end; ++it) {
-      PacketFeedback& packet_feedback = it->second;
-      if (it->second.previously_reported_lost) {
-        continue;
-      }
-      it->second.previously_reported_lost = true;
-      PacketResult result;
-      result.sent_packet = packet_feedback.sent;
-      result.sent_with_ect1 = packet_feedback.sent_with_ect1;
-      result.reported_lost_for_the_first_time = true;
-      result.rtp_packet_info = {
-          .ssrc = packet_feedback.ssrc,
-          .rtp_sequence_number = packet_feedback.rtp_sequence_number,
-          .is_retransmission = packet_feedback.is_retransmission};
-      packet_result_vector.push_back(result);
-    }
+  if (sequence_number_in_report.has_value() && !history_.empty()) {
+    history_.ForEachInRange(
+        sequence_number_in_report->minimum(),
+        sequence_number_in_report->maximum(), [&](PacketFeedback& entry) {
+          if (entry.previously_reported_lost) {
+            return;
+          }
+          entry.previously_reported_lost = true;
+          PacketResult result;
+          result.sent_packet = entry.sent;
+          result.sent_with_ect1 = entry.sent_with_ect1;
+          result.reported_lost_for_the_first_time = true;
+          result.rtp_packet_info = {
+              .ssrc = entry.ssrc,
+              .rtp_sequence_number = entry.rtp_sequence_number,
+              .is_retransmission = entry.is_retransmission};
+          packet_result_vector.push_back(result);
+        });
   }
 
   if (failed_lookups > 0) {
@@ -508,7 +497,8 @@ DataSize TransportFeedbackAdapter::GetOutstandingData() const {
 std::optional<PacketFeedback> TransportFeedbackAdapter::RetrievePacketFeedback(
     const SsrcAndRtpSequencenumber& key,
     bool received) {
-  auto it = rtp_to_transport_sequence_number_.find(key);
+  auto it = rtp_to_transport_sequence_number_.find(
+      MakeRtpKey(key.ssrc, key.rtp_sequence_number));
   if (it == rtp_to_transport_sequence_number_.end()) {
     return std::nullopt;
   }
@@ -526,17 +516,15 @@ std::optional<PacketFeedback> TransportFeedbackAdapter::RetrievePacketFeedback(
     return std::nullopt;
   }
   if (transport_seq_num > last_ack_seq_num_) {
-    // Starts at history_.begin() if last_ack_seq_num_ < 0, since any
-    // valid sequence number is >= 0.
-    for (auto it = history_.upper_bound(last_ack_seq_num_);
-         it != history_.upper_bound(transport_seq_num); ++it) {
-      in_flight_.RemoveInFlightPacketBytes(it->second);
-    }
+    history_.ForEachInRange(last_ack_seq_num_ + 1, transport_seq_num,
+                            [&](const PacketFeedback& fb) {
+                              in_flight_.RemoveInFlightPacketBytes(fb);
+                            });
     last_ack_seq_num_ = transport_seq_num;
   }
 
-  auto it = history_.find(transport_seq_num);
-  if (it == history_.end()) {
+  PacketFeedback* entry = history_.Find(transport_seq_num);
+  if (entry == nullptr) {
     RTC_LOG(LS_INFO) << "Failed to lookup send time for packet with "
                      << transport_seq_num
                      << ". Send time history too small or packet was "
@@ -544,7 +532,7 @@ std::optional<PacketFeedback> TransportFeedbackAdapter::RetrievePacketFeedback(
     return std::nullopt;
   }
 
-  if (it->second.sent.send_time.IsInfinite()) {
+  if (entry->sent.send_time.IsInfinite()) {
     // TODO(srte): Fix the tests that makes this happen and make this a
     // DCHECK.
     RTC_DLOG(LS_ERROR)
@@ -552,20 +540,19 @@ std::optional<PacketFeedback> TransportFeedbackAdapter::RetrievePacketFeedback(
     return std::nullopt;
   }
 
-  PacketFeedback packet_feedback = it->second;
+  PacketFeedback packet_feedback = *entry;
   if (received) {
     // Note: Lost packets are not removed from history because they might
     // be reported as received by a later feedback.
     rtp_to_transport_sequence_number_.erase(
-        {.ssrc = packet_feedback.ssrc,
-         .rtp_sequence_number = packet_feedback.rtp_sequence_number});
-    history_.erase(it);
+        MakeRtpKey(packet_feedback.ssrc, packet_feedback.rtp_sequence_number));
+    history_.Erase(transport_seq_num);
   } else {
     // Update `previously_reported_lost` after taking copy of the
     // `packet_feedback'. Thus the new value would be returned next time caller
     // retrieves the feedback. This way caller can distinguish when packet was
     // reported lost for the first time and thus account such loss only once.
-    it->second.previously_reported_lost = true;
+    entry->previously_reported_lost = true;
   }
   return packet_feedback;
 }

@@ -14,10 +14,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include <deque>
-#include <queue>
 #include <span>
 
+#include "absl/container/inlined_vector.h"
 #include "modules/rtp_rtcp/source/rtp_format.h"
 #include "modules/rtp_rtcp/source/rtp_packet_to_send.h"
 #include "modules/video_coding/codecs/h264/include/h264_globals.h"
@@ -80,18 +79,22 @@ class RtpPacketizerH264 : public RtpPacketizer {
     uint8_t header;
   };
 
-  bool GeneratePackets(H264PacketizationMode packetization_mode);
-  bool PacketizeFuA(size_t fragment_index);
-  size_t PacketizeStapA(size_t fragment_index);
-  bool PacketizeSingleNalu(size_t fragment_index);
+  bool GeneratePackets(std::span<const std::span<const uint8_t>> fragments,
+                       H264PacketizationMode packetization_mode);
+  bool PacketizeFuA(std::span<const std::span<const uint8_t>> fragments,
+                    size_t fragment_index);
+  size_t PacketizeStapA(std::span<const std::span<const uint8_t>> fragments,
+                        size_t fragment_index);
+  bool PacketizeSingleNalu(std::span<const std::span<const uint8_t>> fragments,
+                           size_t fragment_index);
 
   void NextAggregatePacket(RtpPacketToSend* rtp_packet);
   void NextFragmentPacket(RtpPacketToSend* rtp_packet);
 
   const PayloadSizeLimits limits_;
   size_t num_packets_left_;
-  std::deque<std::span<const uint8_t>> input_fragments_;
-  std::queue<PacketUnit> packets_;
+  size_t next_packet_index_ = 0;
+  absl::InlinedVector<PacketUnit, 16> packets_;
 };
 }  // namespace webrtc
 #endif  // MODULES_RTP_RTCP_SOURCE_RTP_FORMAT_H264_H_

@@ -129,6 +129,12 @@ Timestamp PrioritizedPacketQueue::StreamQueue::LeadingPacketEnqueueTime(
   return packets_[priority_level].front().enqueue_time;
 }
 
+Timestamp PrioritizedPacketQueue::StreamQueue::LeadingPacketRawEnqueueTime(
+    int priority_level) const {
+  RTC_DCHECK(!packets_[priority_level].empty());
+  return packets_[priority_level].front().raw_enqueue_time;
+}
+
 Timestamp PrioritizedPacketQueue::StreamQueue::LastEnqueueTime() const {
   return last_enqueue_time_;
 }
@@ -169,8 +175,6 @@ void PrioritizedPacketQueue::Push(Timestamp enqueue_time,
   }
   stream_queue = it->second.get();
 
-  auto enqueue_time_iterator =
-      enqueue_times_.insert(enqueue_times_.end(), enqueue_time);
   RTC_DCHECK(packet->packet_type().has_value());
   RtpPacketMediaType packet_type = packet->packet_type().value();
   int prio_level =
@@ -182,7 +186,7 @@ void PrioritizedPacketQueue::Push(Timestamp enqueue_time,
   RTC_DCHECK_LT(prio_level, kNumPriorityLevels);
   QueuedPacket queued_packed = {.packet = std::move(packet),
                                 .enqueue_time = enqueue_time,
-                                .enqueue_time_iterator = enqueue_time_iterator};
+                                .raw_enqueue_time = enqueue_time};
   // In order to figure out how much time a packet has spent in the queue
   // while not in a paused state, we subtract the total amount of time the
   // queue has been paused so far, and when the packet is popped we subtract
@@ -302,8 +306,19 @@ Timestamp PrioritizedPacketQueue::LeadingPacketEnqueueTimeForRetransmission()
 }
 
 Timestamp PrioritizedPacketQueue::OldestEnqueueTime() const {
-  return enqueue_times_.empty() ? Timestamp::MinusInfinity()
-                                : enqueue_times_.front();
+  if (size_packets_ == 0) {
+    return Timestamp::MinusInfinity();
+  }
+  Timestamp oldest = Timestamp::PlusInfinity();
+  for (int i = 0; i < kNumPriorityLevels; ++i) {
+    for (const StreamQueue* stream : streams_by_prio_[i]) {
+      Timestamp t = stream->LeadingPacketRawEnqueueTime(i);
+      if (t < oldest) {
+        oldest = t;
+      }
+    }
+  }
+  return oldest;
 }
 
 TimeDelta PrioritizedPacketQueue::AverageQueueTime() const {
@@ -415,9 +430,6 @@ void PrioritizedPacketQueue::DequeuePacketInternal(QueuedPacket& packet) {
   packet.packet->set_time_in_send_queue(time_in_non_paused_state);
 
   RTC_DCHECK(size_packets_ > 0 || queue_time_sum_ == TimeDelta::Zero());
-
-  RTC_CHECK(packet.enqueue_time_iterator != enqueue_times_.end());
-  enqueue_times_.erase(packet.enqueue_time_iterator);
 }
 
 void PrioritizedPacketQueue::MaybeUpdateTopPrioLevel() {

@@ -98,7 +98,37 @@ Use a pinned CPU, alternate the order and compare medians over repeated runs.
     `10,006 -> 6` (`-99.94%`), allocated bytes `4.59 MiB -> 189 KiB` (`-96.0%`),
     median CPU `224.9 -> 140.6 ns/pkt` (`-37.5%`).
 - **`PrioritizedPacketQueue` (`driscord/pacer_bench.cc`):**
-  - Replaced per-stream `std::deque<QueuedPacket>` with power-of-two `PacketFifo`.
-  - `--verify` is byte-identical (`151,583 B`); median CPU fell `-16.3%` on
-    `voice_only`, `-10.5%` on `camera`, `-8.1%` on `simulcast`, and `-6.3..7.0%`
-    on full pacer controller paths.
+  - Replaced per-stream `std::deque<QueuedPacket>` with power-of-two `PacketFifo`
+    and removed per-packet `std::list<Timestamp> enqueue_times_` (computing
+    `OldestEnqueueTime()` across active queue heads).
+  - `--verify` is byte-identical (`151,583 B`); across the two steps median CPU
+    fell to `32.7 ns/pkt` (`voice_only`, `-25%` vs v3), `27.8 ns/pkt` (`camera`,
+    `-35%`), `26.1 ns/pkt` (`screen`, `-47%`), `25.9 ns/pkt` (`simulcast`, `-51%`),
+    and `-23..24%` on full pacer controller paths.
+
+## Hotpath zero-alloc & FFmpeg `libavutil` trimming (`v160-driscord.4`)
+
+- **`TransportFeedbackAdapter` (`driscord/transport_feedback_bench.cc`):**
+  - Replaced `std::map<int64_t, PacketFeedback> history_` with a bounded
+    power-of-two `FeedbackRing` (`<= 2048` slots, `<= ~320 KiB`) + `cold_` spill
+    for long-lived lost packets, `rtp_to_transport_sequence_number_` with
+    `absl::flat_hash_map<uint64_t, int64_t>`, and `InFlightBytesTracker` with
+    `absl::InlinedVector`.
+  - `--verify` (TWCC, RFC 8888 CCFB, non-RTX retransmits, route switch, `>2048`
+    spill recovery) is byte-identical (`6,102 B`). On 100k packets with 2% loss:
+    median CPU `595.4 -> 278.1 ns/pkt` (`-53.3%`, `2.14x` faster), allocations
+    `233,336 -> 34,128` (`-85.4%`), allocated bytes `46.25 -> 24.93 MiB` (`-46.1%`).
+- **`RtpPacketizerH264` (`driscord/h264_packetizer_bench.cc`):**
+  - Replaced both per-frame `std::deque` members and intermediate `std::vector`
+    allocations (NALU scan + `SplitAboutEqually`) with stack-backed
+    `absl::InlinedVector`.
+  - `--verify` is byte-identical (`1,043 B`). On 20k 1080p60 frames (186k packets):
+    allocations fell `121,002 -> 334` (`-99.72%`), bytes `24.32 MiB -> 256.5 KiB` (`-98.95%`).
+- **`PacketRouter` & `SendDelayStats`:**
+  - Replaced per-batch `std::set<RtpRtcpInterface*>` with `absl::InlinedVector`,
+    and per-video-packet `std::map<uint16_t, Packet>` in `SendDelayStats` with a
+    flat ring buffer (0 per-packet allocations).
+- **Dead FFmpeg `libavutil` trimming (`driscord/trim_third_party.py`):**
+  - Excluded 31+ unreachable FFmpeg objects (FFT/MDCT `tx_float`, `cbrt_data`,
+    `camellia`, `aes`, `twofish`, `iamf`, `float_dsp`, `fixed_dsp`, etc.),
+    cutting archive `.bss` from `697.2` to `384.3 KiB` (`-312.9 KiB`, `-44.9%`).
