@@ -132,3 +132,38 @@ Use a pinned CPU, alternate the order and compare medians over repeated runs.
   - Excluded 31+ unreachable FFmpeg objects (FFT/MDCT `tx_float`, `cbrt_data`,
     `camellia`, `aes`, `twofish`, `iamf`, `float_dsp`, `fixed_dsp`, etc.),
     cutting archive `.bss` from `697.2` to `384.3 KiB` (`-312.9 KiB`, `-44.9%`).
+
+## Receive-path, send-path & APM/AEC3 optimizations (`v160-driscord.5`)
+
+- **Receive-path zero-alloc (`driscord/receive_path_bench.cc`, `driscord/neteq_bench.cc`):**
+  - `PacketArrivalHistory`: replaced `std::map` + 2× `std::deque` with
+    contiguous reusable `PacketQueue` + amortized compaction (`-59%` history
+    CPU, `-99.97%` impaired allocs `40,732 -> 12`, `-15.6..-17.0%` full NetEq
+    Opus insertion CPU).
+  - `PacketLossStats`: replaced 2× `std::set<uint16_t>` with inline 101-slot
+    sorted wrap-aware array (`-77..-82%` CPU, `0` heap allocations).
+  - `RtpVideoStreamReceiver2`: consolidated `last_seq_num_for_pic_id_` and
+    `last_timestamp_for_pic_id_` into `frame_history_` with spare node reuse
+    (`-8.4..-16.9%` CPU, `-29.1%` stalled peak RAM).
+  - Both `neteq_bench --verify` (`6.34 MiB`) and `receive_path_bench --verify`
+    (`601 KiB`) are byte-identical vs `v160-driscord.4`.
+- **RTP send-path allocation & COW reduction (`driscord/rtp_video_send_bench.cc`):**
+  - `RTPSenderVideo`: reserved packet batch, released unused templates before
+    payload writes, moved final `middle_packet`, and prepended RED headers
+    in-place instead of cloning a second `RtpPacketToSend`.
+  - `RtpSenderEgress`: replaced RED payload before `SetPayloadType` so COW
+    copies only the RTP header during FEC prep; `RtpPacket` reserves 4
+    extension entries on first write.
+  - `--verify` (`24.33 MiB`), `pacer_bench --verify`, and
+    `rtp_history_bench --verify` are byte-identical; allocations fell `-6.1%`
+    (video), `-26.1%` / `-31.7%` bytes (RED/ULPFEC), and `-21.7%` (audio).
+- **AudioProcessing & AEC3 (`driscord/apm_bench.cc`):**
+  - `AudioProcessingImpl`: lazily allocates the 100-frame legacy AGC1 render
+    queue only when legacy digital AGC1 is active (`-35,096 B` per APM
+    instance); skips capture RMS/volume histogram work when
+    `!RTC_METRICS_ENABLED`.
+  - AEC3: defers matched-filter peak search & overlap tie-breaking to winning
+    candidates, fast-paths strict-majority lag aggregation, early-rejects
+    ineligible narrowband peaks, and skips disabled dump formatting.
+  - `--verify` (`18.64 MiB`) is byte-identical; `-2.6..-5.3%` CPU across all
+    11/11 pairs (`-5.28%` instructions), `0` steady-state allocations.
