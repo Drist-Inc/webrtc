@@ -62,8 +62,18 @@ def inspect_sdk(sdk: Path, target: str) -> dict:
     archive_path = out / "obj" / archive_name
     if not archive_path.is_file():
         raise RuntimeError(f"SDK archive missing: {archive_path}")
-    if not (sdk / "src/api/peer_connection_interface.h").is_file():
-        raise RuntimeError(f"SDK headers missing: {sdk}")
+    headers = [
+        "api/peer_connection_interface.h",
+        "third_party/abseil-cpp/absl/types/span.h",
+        "third_party/boringssl/src/include/openssl/curve25519.h",
+        "third_party/libyuv/include/libyuv/convert.h",
+        "third_party/opus/src/include/opus.h",
+    ]
+    if target == "android":
+        headers.append("third_party/jni_zero/jni_zero.h")
+    for header in headers:
+        if not (sdk / "src" / header).is_file():
+            raise RuntimeError(f"SDK header missing: {sdk}/src/{header}")
     if not (out / "args.gn").is_file():
         raise RuntimeError(f"SDK args.gn missing: {out / 'args.gn'}")
 

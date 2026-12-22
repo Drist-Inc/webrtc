@@ -406,6 +406,10 @@ echo "==> Building ${BUILD_TARGETS[*]}..."
 
 ARCHIVE="$OUT_DIR/obj/$ARCHIVE_NAME"
 [ -f "$ARCHIVE" ] || die "GN completed but $ARCHIVE was not produced"
+# Include undefined symbols so a dangling high-bit-depth reference fails here too.
+"$SOURCE_DIR/third_party/llvm-build/Release+Asserts/bin/llvm-nm" --quiet -gj "$ARCHIVE" \
+    | awk '/^_?dav1d_.*_8bpc/ { low=1 } /^_?dav1d_.*_16bpc/ { high=1 }
+           END { exit !(low && !high) }' || die "Expected only 8-bit dav1d in $ARCHIVE"
 if [ "$TARGET" = android ]; then
     cp "$OUT_DIR/lib.java/sdk/android/libwebrtc.jar" "$OUT_DIR/libwebrtc.jar"
 fi
@@ -415,7 +419,17 @@ rm -rf "$SDK_STAGING"
 mkdir -p "$SDK_STAGING/src"
 (
     cd "$SOURCE_DIR"
-    find . -path ./out -prune -o -type f \
+    # Export the Driscord include tree without Chromium's toolchains and sysroots.
+    find api audio call common_audio common_video logging media modules net p2p pc \
+        rtc_base sdk stats system_wrappers video \
+        third_party/abseil-cpp/absl third_party/boringssl/src/include \
+        third_party/dav1d/libdav1d/include third_party/jni_zero \
+        third_party/libaom/source/libaom/aom third_party/libvpx/source/libvpx/vpx \
+        third_party/libyuv/include third_party/openh264/src/codec/api/wels \
+        third_party/opus/src/include third_party/pffft/src third_party/sframe/src/include \
+        \( -name test -o -name testing -o -name neural_residual_echo_estimator \) -prune -o \
+        -type f ! -path api/audio/tflite_model_handle.h \
+        ! -path api/audio/neural_residual_echo_estimator_creator.h \
         \( -name '*.h' -o -name '*.hpp' -o -name '*.inc' \
         -o -name '*.inl' -o -name '*.def' \) -print0 \
         | tar --null --files-from=- -cf - \

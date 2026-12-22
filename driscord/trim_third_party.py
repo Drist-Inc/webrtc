@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Temporarily trim unused third_party sources inside a WebRTC checkout.
 
-WebRTC's nested Chromium third_party checkouts (ffmpeg, libvpx) compile
-containers, audio codecs, and VP9 that Driscord never uses. This helper
+WebRTC's nested Chromium third_party checkouts (ffmpeg, libvpx, dav1d) compile
+containers, codecs and bit depths that Driscord never uses. This helper
 backs up the few touched files into a state directory and applies minimal
 filter edits before GN/Ninja run; `restore` puts the nested checkouts back
 into a pristine state on exit.
@@ -16,6 +16,7 @@ import shutil
 from pathlib import Path
 
 STATE_MANIFEST = "manifest.json"
+
 
 def _gn_filter_exclude(var_names: list[str], exclude_var: str, indent: str = "") -> str:
     lines: list[str] = []
@@ -175,6 +176,10 @@ def backup_file(source_dir: Path, state_dir: Path, rel: str, backed_up: list[str
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
         backed_up.append(rel)
+        # A later upstream anchor may fail. Record each backup before editing.
+        tmp = state_dir / "manifest.tmp"
+        tmp.write_text(json.dumps({"files": backed_up}))
+        tmp.replace(state_dir / STATE_MANIFEST)
     return src
 
 
@@ -320,8 +325,30 @@ def apply(source_dir: Path, state_dir: Path) -> None:
         )
     )
 
-    (state_dir / STATE_MANIFEST).write_text(json.dumps({"files": backed_up}, indent=2) + "\n")
-    print(f"Trimmed {len(backed_up)} third_party files (FFmpeg H.264-only, libvpx VP8-only)")
+    # 3. WebRTC's Dav1dDecoder::OutputPicture accepts only 8-bit frames.
+    dav_build = backup_file(source_dir, state_dir, "third_party/dav1d/BUILD.gn", backed_up)
+    dav_text = dav_build.read_text()
+    for old, new in (
+        ('    ":dav1d_10bit",\n', ""),
+        ("sources = x86_asm_sources", 'sources = filter_exclude(x86_asm_sources, [ "*16_*.asm" ])'),
+        ("sources += arm64_asm_sources",
+         'sources += filter_exclude(arm64_asm_sources, [ "*16.S", "*16_sve.S" ])'),
+    ):
+        if dav_text.count(old) != 1:
+            raise SystemExit(f"Unexpected {dav_build}: expected one {old!r}")
+        dav_text = dav_text.replace(old, new)
+    dav_build.write_text(dav_text)
+
+    # Android shares the Linux arm64 config.
+    for platform in ("linux/x64", "win/x64", "apple/arm64", "linux/arm64"):
+        rel = f"third_party/dav1d/config/{platform}/config.h"
+        config = backup_file(source_dir, state_dir, rel, backed_up)
+        text = config.read_text()
+        if "#define CONFIG_8BPC 1\n" not in text or text.count("#define CONFIG_16BPC 1\n") != 1:
+            raise SystemExit(f"Unexpected dav1d bit depths in {rel}")
+        config.write_text(text.replace("#define CONFIG_16BPC 1\n", "#define CONFIG_16BPC 0\n"))
+
+    print(f"Trimmed {len(backed_up)} third_party files (H.264, VP8, 8-bit AV1)")
 
 
 def main() -> None:

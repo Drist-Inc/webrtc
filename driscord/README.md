@@ -180,3 +180,17 @@ Use a pinned CPU, alternate the order and compare medians over repeated runs.
   mono Opus with DRED to stereo took 67.61 instead of 69.32 us per 20 ms packet,
   with 4.22 instead of 9.12 C++ allocations including packet parsing.
   NetEq, receive path and APM verification outputs matched the prior SDK.
+
+## SDK and RTP processing (`v160-driscord.7`)
+
+- The SDK ships headers for Driscord, including generated headers and the
+  Android JNI bridge. Chromium toolchains, sysroots, test trees and optional
+  TensorFlow Lite audio APIs are excluded. Add any new consumer dependency to
+  the export in `build_sdk.sh` and check its public header in `publish_sdk.py`.
+- The bundled dav1d decoder builds only the 8-bit path accepted by WebRTC.
+  The archive check also rejects remaining references to 10/12-bit routines.
+- The default environment skips allocating RTP, RTCP and audio playout events.
+  Explicit loggers still receive events before recording starts.
+- H.264 locates Annex B delimiters with `memchr`. AV1 reserves packet space
+  based on transmitted OBUs. Compare `h264_packetizer_bench --verify` and
+  `rtp_video_send_bench --verify` with the previous SDK using `cmp`.
