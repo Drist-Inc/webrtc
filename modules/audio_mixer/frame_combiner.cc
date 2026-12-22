@@ -54,7 +54,12 @@ void SetAudioFrameFields(std::span<const AudioFrame* const> mix_list,
     audio_frame_for_mixing->timestamp_ = mix_list[0]->timestamp_;
     audio_frame_for_mixing->elapsed_time_ms_ = mix_list[0]->elapsed_time_ms_;
     audio_frame_for_mixing->ntp_time_ms_ = mix_list[0]->ntp_time_ms_;
-    std::vector<RtpPacketInfo> packet_infos;
+    // A single frame can share its immutable packet list.
+    if (mix_list.size() == 1) {
+      audio_frame_for_mixing->packet_infos_ = mix_list[0]->packet_infos_;
+      return;
+    }
+    size_t packet_count = 0;
     for (const auto& frame : mix_list) {
       audio_frame_for_mixing->timestamp_ =
           std::min(audio_frame_for_mixing->timestamp_, frame->timestamp_);
@@ -62,6 +67,11 @@ void SetAudioFrameFields(std::span<const AudioFrame* const> mix_list,
           std::min(audio_frame_for_mixing->ntp_time_ms_, frame->ntp_time_ms_);
       audio_frame_for_mixing->elapsed_time_ms_ = std::max(
           audio_frame_for_mixing->elapsed_time_ms_, frame->elapsed_time_ms_);
+      packet_count += frame->packet_infos_.size();
+    }
+    std::vector<RtpPacketInfo> packet_infos;
+    packet_infos.reserve(packet_count);
+    for (const auto* frame : mix_list) {
       packet_infos.insert(packet_infos.end(), frame->packet_infos_.begin(),
                           frame->packet_infos_.end());
     }
@@ -92,6 +102,15 @@ void MixToFloatFrame(std::span<const AudioFrame* const> mix_list,
   for (size_t i = 0; i < mix_list.size(); ++i) {
     InterleavedView<const int16_t> frame_data = mix_list[i]->data_view();
     RTC_CHECK(!frame_data.empty());
+    if (number_of_channels == 2) {
+      auto left = mixing_buffer[0];
+      auto right = mixing_buffer[1];
+      for (size_t k = 0; k < left.size(); ++k) {
+        left[k] += frame_data[2 * k];
+        right[k] += frame_data[2 * k + 1];
+      }
+      continue;
+    }
     for (size_t j = 0; j < number_of_channels; ++j) {
       MonoView<float> channel = mixing_buffer[j];
       for (size_t k = 0; k < SamplesPerChannel(channel); ++k) {
@@ -111,7 +130,16 @@ void InterleaveToAudioFrame(DeinterleavedView<float> deinterleaved,
                             AudioFrame* audio_frame_for_mixing) {
   InterleavedView<int16_t> mixing_data = audio_frame_for_mixing->mutable_data(
       deinterleaved.samples_per_channel(), deinterleaved.num_channels());
-  // Put data in the result frame.
+  if (mixing_data.num_channels() == 2) {
+    auto left = deinterleaved[0];
+    auto right = deinterleaved[1];
+    for (size_t j = 0; j < left.size(); ++j) {
+      mixing_data[2 * j] = FloatS16ToS16(left[j]);
+      mixing_data[2 * j + 1] = FloatS16ToS16(right[j]);
+    }
+    return;
+  }
+
   for (size_t i = 0; i < mixing_data.num_channels(); ++i) {
     auto channel = deinterleaved[i];
     for (size_t j = 0; j < mixing_data.samples_per_channel(); ++j) {

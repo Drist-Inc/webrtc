@@ -37,7 +37,6 @@ namespace {
 
 using ::testing::ElementsAreArray;
 using ::testing::IsEmpty;
-using ::testing::UnorderedElementsAreArray;
 
 struct FrameCombinerConfig {
   bool use_limiter;
@@ -136,7 +135,38 @@ TEST(FrameCombiner, ContainsAllRtpPacketInfos) {
     combiner.Combine(frames_to_combine, kNumChannels, kSampleRateHz,
                      frames_to_combine.size(), &audio_frame_for_mixing);
     EXPECT_THAT(audio_frame_for_mixing.packet_infos_,
-                UnorderedElementsAreArray(packet_infos));
+                ElementsAreArray(packet_infos));
+  }
+}
+
+TEST(FrameCombiner, MixesMonoIntoStereoAndUpmixesInputsInPlace) {
+  constexpr int kRate = 44100;
+  constexpr int kSamples = kRate / 100;
+  AudioFrame mono(kRate, 1);
+  AudioFrame stereo(kRate, 2);
+  AudioFrame muted(kRate, 1);
+  auto voice = mono.mutable_data(kSamples, 1);
+  auto music = stereo.mutable_data(kSamples, 2);
+  std::iota(voice.begin(), voice.end(), -220);
+  std::iota(music.begin(), music.end(), -500);
+
+  AudioFrame* frames[] = {&mono, &stereo, &muted};
+  AudioFrame output;
+  FrameCombiner combiner(false);
+  combiner.Combine(frames, 2, kRate, 3, &output);
+
+  EXPECT_TRUE(muted.muted());
+  EXPECT_EQ(muted.num_channels(), 2u);
+  ASSERT_EQ(mono.num_channels(), 2u);
+  ASSERT_EQ(output.num_channels(), 2u);
+  ASSERT_EQ(output.samples_per_channel(), static_cast<size_t>(kSamples));
+  for (int i = 0; i < kSamples; ++i) {
+    const int sample = i - 220;
+    const int left = 2 * i - 500;
+    EXPECT_EQ(mono.data()[2 * i], sample);
+    EXPECT_EQ(mono.data()[2 * i + 1], sample);
+    EXPECT_EQ(output.data()[2 * i], sample + left);
+    EXPECT_EQ(output.data()[2 * i + 1], sample + left + 1);
   }
 }
 

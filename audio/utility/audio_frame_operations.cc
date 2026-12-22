@@ -121,6 +121,14 @@ void AudioFrameOperations::UpmixChannels(size_t target_number_of_channels,
     // is irrevocably overwritten.
     auto frame_data = frame->mutable_data(frame->samples_per_channel_,
                                           target_number_of_channels);
+    if (target_number_of_channels == 2) {
+      for (size_t i = frame->samples_per_channel_; i > 0; --i) {
+        const int16_t sample = frame_data[i - 1];
+        frame_data[2 * i - 2] = sample;
+        frame_data[2 * i - 1] = sample;
+      }
+      return;
+    }
     for (int i = frame->samples_per_channel_ - 1; i >= 0; --i) {
       for (size_t j = 0; j < target_number_of_channels; ++j) {
         frame_data[target_number_of_channels * i + j] = frame_data[i];
