@@ -14,7 +14,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -39,6 +38,11 @@ namespace {
 // an arrived packet, without changing NetEq's playout or buffering policy.
 constexpr int kMaxDredDurationMs = 100;
 constexpr int kMinDredFrameDurationMs = 10;
+
+// Only Opus code 3 packets can carry extensions in their padding (RFC 6716).
+bool MayContainDred(const Buffer& payload) {
+  return payload.size() >= 3 && (payload[0] & 3) == 3 && (payload[1] & 0x40);
+}
 
 class DredFrame final : public AudioDecoder::EncodedAudioFrame {
  public:
@@ -91,11 +95,14 @@ class DredFrame final : public AudioDecoder::EncodedAudioFrame {
 // already-scheduled concealment output, never NetEq's buffers or controller.
 struct AudioDecoderOpusImpl::OutputRecovery {
   enum class ModelState { kUninitialized, kReady, kUnavailable };
+  static constexpr size_t kMaxCarriers =
+      kMaxDredDurationMs / kMinDredFrameDurationMs;
+  using DredPtr = std::unique_ptr<OpusDRED, decltype(&opus_dred_free)>;
   struct Carrier {
     uint32_t timestamp;
     int begin;
     int end;
-    std::shared_ptr<OpusDRED> dred;
+    DredPtr dred;
   };
 
   OutputRecovery(int sample_rate, size_t channels)
@@ -119,6 +126,7 @@ struct AudioDecoderOpusImpl::OutputRecovery {
     ++generation_;
     ClearPrediction();
     history_.clear();
+    spare_.reset();
     newest_packet_.reset();
     newest_dred_.reset();
   }
@@ -132,15 +140,12 @@ struct AudioDecoderOpusImpl::OutputRecovery {
     return delta >= -sample_rate_ / 10 && delta <= sample_rate_ / 10;
   }
 
-  void Observe(const Buffer& payload, uint32_t timestamp, int duration) {
-    if (duration <= 0 || payload.empty() ||
-        payload.size() >
-            static_cast<size_t>(std::numeric_limits<opus_int32>::max()))
-      return;
-    if (opus_packet_get_nb_channels(payload.data()) != 1) {
-      Reset();
-      return;
-    }
+  void DropOldest() {
+    spare_ = std::move(history_.front().dred);
+    history_.erase(history_.begin());
+  }
+
+  void Observe(const Buffer& payload, uint32_t timestamp) {
     if (newest_packet_) {
       const int32_t delta = static_cast<int32_t>(timestamp - *newest_packet_);
       if (delta > sample_rate_ / 10 || delta < -sample_rate_ / 10)
@@ -151,7 +156,9 @@ struct AudioDecoderOpusImpl::OutputRecovery {
       newest_packet_ = timestamp;
     while (!history_.empty() && *newest_packet_ - history_.front().timestamp >
                                     static_cast<uint32_t>(sample_rate_ / 10))
-      history_.pop_front();
+      DropOldest();
+    if (!MayContainDred(payload))
+      return;
     for (const auto& carrier : history_)
       if (carrier.timestamp == timestamp)
         return;
@@ -165,36 +172,44 @@ struct AudioDecoderOpusImpl::OutputRecovery {
         model_state_ = ModelState::kUnavailable;
         return;
       }
+      history_.reserve(kMaxCarriers);
       model_state_ = ModelState::kReady;
     }
     if (model_state_ != ModelState::kReady)
       return;
-    int error = OPUS_OK;
-    std::shared_ptr<OpusDRED> dred(opus_dred_alloc(&error), opus_dred_free);
-    if (!dred || error != OPUS_OK)
-      return;
+    // Parse into an expired carrier. A packet without DRED must never
+    // overwrite history that can still be used by Recover().
+    if (!spare_) {
+      int error = OPUS_OK;
+      spare_.reset(opus_dred_alloc(&error));
+      if (!spare_ || error != OPUS_OK)
+        return;
+    }
     int end = 0;
-    const int begin = opus_dred_parse(model_, dred.get(), payload.data(),
+    const int begin = opus_dred_parse(model_, spare_.get(), payload.data(),
                                       static_cast<opus_int32>(payload.size()),
                                       sample_rate_ / 10, sample_rate_, &end, 1);
     if (begin <= 0)
       return;
     if (!newest_dred_ || static_cast<int32_t>(timestamp - *newest_dred_) > 0)
       newest_dred_ = timestamp;
-    history_.push_back(
-        {timestamp, std::min(begin, sample_rate_ / 10), end, std::move(dred)});
-    while (history_.size() > 10)
-      history_.pop_front();
+    Carrier carrier{timestamp, std::min(begin, sample_rate_ / 10), end,
+                    std::move(spare_)};
+    if (history_.size() == kMaxCarriers)
+      DropOldest();
+    history_.push_back(std::move(carrier));
   }
 
   void Decoded(uint64_t generation,
-               uint32_t timestamp_end,
-               size_t samples,
+               uint32_t timestamp,
+               size_t decoded_size,
                bool speech,
                const Buffer& payload,
                bool fec) {
     if (generation != generation_)
       return;
+    const size_t samples = decoded_size / channels_;
+    const uint32_t timestamp_end = timestamp + samples;
     rendered_.clear();
     if (!speech || !Eligible(timestamp_end)) {
       ClearPrediction();
@@ -208,15 +223,15 @@ struct AudioDecoderOpusImpl::OutputRecovery {
         ClearPrediction();
         return;
       }
-      scratch_.resize(sample_rate_ * 120 / 1000 * channels_);
       rendered_.reserve(4 * frame_samples_ * channels_);
     }
-    // Warm neural PLC from real, already-decoded past packets. Its primary PCM
-    // is discarded; the original decoder and its output stay untouched.
+    // Warm the same predictor without clipping and converting discarded PCM.
+    // Opus PLC and DRED return before the primary output soft clipper.
     const int decoded_samples = static_cast<int>(samples);
-    if (opus_decode(shadow_, payload.data(), payload.size(), scratch_.data(),
-                    fec ? decoded_samples : sample_rate_ * 120 / 1000,
-                    fec ? 1 : 0) != decoded_samples) {
+    scratch_.SetSize(decoded_size);
+    if (opus_decode_float(shadow_, payload.data(), payload.size(),
+                          scratch_.data(), decoded_samples,
+                          fec ? 1 : 0) != decoded_samples) {
       ClearPrediction();
       return;
     }
@@ -257,18 +272,22 @@ struct AudioDecoderOpusImpl::OutputRecovery {
           break;
         }
       }
+      if (carrier != history_.rend() &&
+          opus_dred_process(model_, carrier->dred.get(), carrier->dred.get()) !=
+              OPUS_OK)
+        return false;
+      const size_t start = rendered_.size();
+      rendered_.resize(start + frame_samples_ * channels_);
+      auto frame = std::span(rendered_).subspan(start);
       int decoded = 0;
       if (carrier != history_.rend()) {
         const int32_t offset =
             static_cast<int32_t>(carrier->timestamp - *next_shadow_timestamp_);
-        if (opus_dred_process(model_, carrier->dred.get(),
-                              carrier->dred.get()) != OPUS_OK)
-          return false;
         decoded = opus_decoder_dred_decode(shadow_, carrier->dred.get(), offset,
-                                           scratch_.data(), frame_samples_);
+                                           frame.data(), frame_samples_);
       } else {
-        decoded = opus_decode(shadow_, nullptr, 0, scratch_.data(),
-                              frame_samples_, 0);
+        decoded =
+            opus_decode(shadow_, nullptr, 0, frame.data(), frame_samples_, 0);
       }
       if (decoded != frame_samples_) {
         ClearPrediction();
@@ -278,9 +297,7 @@ struct AudioDecoderOpusImpl::OutputRecovery {
       // in WebRtcOpus_Decode's postprocessing.
       if (channels_ == 2)
         for (int sample = 0; sample < frame_samples_ * 2; sample += 2)
-          scratch_[sample + 1] = scratch_[sample];
-      rendered_.insert(rendered_.end(), scratch_.begin(),
-                       scratch_.begin() + frame_samples_ * channels_);
+          frame[sample + 1] = frame[sample];
       *next_shadow_timestamp_ += frame_samples_;
     }
 
@@ -292,12 +309,7 @@ struct AudioDecoderOpusImpl::OutputRecovery {
     const size_t fade =
         std::min(samples / 2, static_cast<size_t>(sample_rate_ * 2 / 1000));
     bool changed = false;
-    for (size_t sample = 0; sample < samples; ++sample) {
-      const size_t edge = std::min(sample, samples - 1 - sample);
-      const double weight =
-          fade && edge < fade
-              ? 0.5 * (1.0 - std::cos(3.14159265358979323846 * edge / fade))
-              : 1.0;
+    auto blend = [&](size_t sample, double weight) {
       for (size_t channel = 0; channel < channels_; ++channel) {
         const size_t index = sample * channels_ + channel;
         const int16_t value = static_cast<int16_t>(std::lrint(
@@ -305,6 +317,17 @@ struct AudioDecoderOpusImpl::OutputRecovery {
         changed |= value != output[index];
         output[index] = value;
       }
+    };
+    for (size_t edge = 0; edge < fade; ++edge) {
+      const double weight =
+          0.5 * (1.0 - std::cos(3.14159265358979323846 * edge / fade));
+      blend(edge, weight);
+      blend(samples - 1 - edge, weight);
+    }
+    // The middle has unit weight, so its PCM needs no rounding.
+    for (size_t i = fade * channels_; i < (samples - fade) * channels_; ++i) {
+      changed |= output[i] != rendered_[skip + i];
+      output[i] = rendered_[skip + i];
     }
     rendered_.erase(rendered_.begin(),
                     rendered_.begin() + skip + output.size());
@@ -319,49 +342,39 @@ struct AudioDecoderOpusImpl::OutputRecovery {
   ModelState model_state_ = ModelState::kUninitialized;
   OpusDREDDecoder* model_ = nullptr;
   OpusDecoder* shadow_ = nullptr;
-  std::deque<Carrier> history_;
+  std::vector<Carrier> history_;
+  DredPtr spare_{nullptr, opus_dred_free};
   std::optional<uint32_t> newest_packet_, newest_dred_, next_shadow_timestamp_;
   uint32_t rendered_timestamp_ = 0;
   uint64_t generation_ = 0;
-  std::vector<int16_t> scratch_, rendered_;
+  BufferT<float> scratch_;
+  std::vector<int16_t> rendered_;
 };
 
-class AudioDecoderOpusImpl::OutputRecoveryFrame final
-    : public AudioDecoder::EncodedAudioFrame {
+class AudioDecoderOpusImpl::OutputRecoveryFrame final : public OpusFrame {
  public:
   OutputRecoveryFrame(AudioDecoderOpusImpl* owner,
-                      std::unique_ptr<EncodedAudioFrame> frame,
-                      uint32_t timestamp,
-                      Buffer payload,
-                      bool fec,
-                      uint64_t generation)
-      : owner_(owner),
-        frame_(std::move(frame)),
+                      Buffer&& payload,
+                      bool primary,
+                      uint32_t timestamp)
+      : OpusFrame(owner, std::move(payload), primary),
+        recovery_(*owner->output_recovery_),
         timestamp_(timestamp),
-        payload_(std::move(payload)),
-        fec_(fec),
-        generation_(generation) {}
-  size_t Duration() const override { return frame_->Duration(); }
-  bool IsDtxPacket() const override { return frame_->IsDtxPacket(); }
+        generation_(recovery_.generation()) {}
+
   std::optional<DecodeResult> Decode(std::span<int16_t> output) const override {
-    auto result = frame_->Decode(output);
-    if (result && owner_->output_recovery_)
-      owner_->output_recovery_->Decoded(
-          generation_,
-          timestamp_ + result->num_decoded_samples / owner_->channels_,
-          result->num_decoded_samples / owner_->channels_,
-          result->speech_type == AudioDecoder::kSpeech &&
-              !frame_->IsDtxPacket(),
-          payload_, fec_);
+    auto result = OpusFrame::Decode(output);
+    if (result)
+      recovery_.Decoded(
+          generation_, timestamp_, result->num_decoded_samples,
+          result->speech_type == AudioDecoder::kSpeech && !IsDtxPacket(),
+          payload(), !is_primary_payload());
     return result;
   }
 
  private:
-  AudioDecoderOpusImpl* const owner_;
-  const std::unique_ptr<EncodedAudioFrame> frame_;
+  OutputRecovery& recovery_;
   const uint32_t timestamp_;
-  const Buffer payload_;
-  const bool fec_;
   const uint64_t generation_;
 };
 #endif
@@ -423,6 +436,7 @@ std::vector<AudioDecoder::ParseResult> AudioDecoderOpusImpl::ParsePayload(
   // Queue recovery only for an observed gap, never speculative history for
   // contiguous or reordered primary packets. Do not rewind stream startup.
   if (dred_decoder_ && has_decoded_packet_ && has_gap &&
+      MayContainDred(payload) &&
       primary_duration >= sample_rate_hz_ * kMinDredFrameDurationMs / 1000 &&
       opus_packet_get_nb_channels(payload.data()) == 1) {
     int dred_error = OPUS_OK;
@@ -467,7 +481,7 @@ std::vector<AudioDecoder::ParseResult> AudioDecoderOpusImpl::ParsePayload(
       if (!output_recovery_)
         output_recovery_ =
             std::make_unique<OutputRecovery>(sample_rate_hz_, channels_);
-      output_recovery_->Observe(payload, timestamp, primary_duration);
+      output_recovery_->Observe(payload, timestamp);
       output_recovery = output_recovery_->Eligible(timestamp);
     } else if (output_recovery_) {
       output_recovery_->Reset();
@@ -475,36 +489,28 @@ std::vector<AudioDecoder::ParseResult> AudioDecoderOpusImpl::ParsePayload(
   }
 #endif
 
+  auto add_frame = [&](Buffer&& data, uint32_t start, bool primary) {
+    std::unique_ptr<EncodedAudioFrame> frame;
+#if defined(WEBRTC_USE_OPUS_DRED)
+    if (output_recovery) {
+      frame = std::make_unique<OutputRecoveryFrame>(this, std::move(data),
+                                                    primary, start);
+    } else
+#endif
+    {
+      frame = std::make_unique<OpusFrame>(this, std::move(data), primary);
+    }
+    results.emplace_back(start, primary ? 0 : 1, std::move(frame));
+  };
   if (PacketHasFec(payload.data(), payload.size())) {
     const int duration =
         PacketDurationRedundant(payload.data(), payload.size());
     RTC_DCHECK_GE(duration, 0);
-    Buffer payload_copy(payload.data(), payload.size());
-    std::unique_ptr<EncodedAudioFrame> fec_frame(
-        new OpusFrame(this, std::move(payload_copy), false));
-#if defined(WEBRTC_USE_OPUS_DRED)
-    if (output_recovery)
-      fec_frame = std::make_unique<OutputRecoveryFrame>(
-          this, std::move(fec_frame), timestamp - duration,
-          Buffer(payload.data(), payload.size()), true,
-          output_recovery_->generation());
-#endif
-    results.emplace_back(timestamp - duration, 1, std::move(fec_frame));
+    results.reserve(results.size() + 2);
+    add_frame(Buffer(payload.data(), payload.size()), timestamp - duration,
+              false);
   }
-#if defined(WEBRTC_USE_OPUS_DRED)
-  Buffer snapshot;
-  if (output_recovery)
-    snapshot.SetData(payload);
-#endif
-  std::unique_ptr<EncodedAudioFrame> frame(
-      new OpusFrame(this, std::move(payload), true));
-#if defined(WEBRTC_USE_OPUS_DRED)
-  if (output_recovery)
-    frame = std::make_unique<OutputRecoveryFrame>(
-        this, std::move(frame), timestamp, std::move(snapshot), false,
-        output_recovery_->generation());
-#endif
-  results.emplace_back(timestamp, 0, std::move(frame));
+  add_frame(std::move(payload), timestamp, true);
   return results;
 }
 

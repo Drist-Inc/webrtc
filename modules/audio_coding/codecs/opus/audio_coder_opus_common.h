@@ -81,6 +81,10 @@ class OpusFrame : public AudioDecoder::EncodedAudioFrame {
                         .speech_type = speech_type};
   }
 
+ protected:
+  const Buffer& payload() const { return payload_; }
+  bool is_primary_payload() const { return is_primary_payload_; }
+
  private:
   AudioDecoder* const decoder_;
   const Buffer payload_;

@@ -766,6 +766,32 @@ TEST(AudioDecoderOpusTest, StereoOutputRecoveryRequiresRecentMonoDred) {
   }
 }
 
+TEST(AudioDecoderOpusTest, StereoOutputRecoveryExpiresAcrossPlainPackets) {
+  const Environment env =
+      CreateTestEnvironment({.field_trials = "WebRTC-Audio-OpusDred/Enabled/"});
+  AudioDecoderOpusImpl decoder(env.field_trials(), 2, kSampleRateHz);
+  auto packets = MakeDredPackets();
+  DecodePrimary(decoder, packets[50], 0);
+  // Plain packets still warm PLC but must not refresh the 100 ms DRED window.
+  for (int i = 1; i <= 4; ++i) {
+    auto& packet = packets[50 + i];
+    const int size = opus_packet_unpad(packet.data(), packet.size());
+    ASSERT_GT(size, 0);
+    packet.SetSize(size);
+    DecodePrimary(decoder, packet, i * kEncoderFrameLength);
+  }
+  std::array<int16_t, 2 * kInputFrameLength> tail{};
+  constexpr uint32_t kEnd = 5 * kEncoderFrameLength;
+  EXPECT_TRUE(decoder.RecoverConcealment(kEnd, tail));
+  EXPECT_TRUE(IsTrivialStereo(tail));
+  const auto unchanged = tail;
+  EXPECT_FALSE(decoder.RecoverConcealment(kEnd + kInputFrameLength, tail));
+  EXPECT_EQ(tail, unchanged);
+
+  DecodePrimary(decoder, packets[56], 6 * kEncoderFrameLength);
+  EXPECT_TRUE(decoder.RecoverConcealment(7 * kEncoderFrameLength, tail));
+}
+
 TEST(AudioDecoderOpusTest, StereoOutputRecoveryInvalidatesQueuedFramesOnReset) {
   const Environment env =
       CreateTestEnvironment({.field_trials = "WebRTC-Audio-OpusDred/Enabled/"});

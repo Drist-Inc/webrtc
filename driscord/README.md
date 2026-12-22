@@ -167,3 +167,16 @@ Use a pinned CPU, alternate the order and compare medians over repeated runs.
     ineligible narrowband peaks, and skips disabled dump formatting.
   - `--verify` (`18.64 MiB`) is byte-identical; `-2.6..-5.3%` CPU across all
     11/11 pairs (`-5.28%` instructions), `0` steady-state allocations.
+
+## Audio mixing and Opus recovery (`v160-driscord.6`)
+
+- Stereo mixing processes left and right together. A single input shares its
+  immutable RTP metadata. Multiple inputs retain source order and the limiter.
+- The stereo decoder warms the same recovery predictor with float output,
+  reuses expired DRED storage and shares each frame's payload with its predictor.
+  The encoder, 100 ms history window and NetEq playout policy are unchanged.
+- On Linux x86-64 (Ryzen 5950X, Clang 23), eight active mono sources with one
+  RTP record each took 3.61 instead of 8.08 us per 10 ms mix. Decoding 128 kbps
+  mono Opus with DRED to stereo took 67.61 instead of 69.32 us per 20 ms packet,
+  with 4.22 instead of 9.12 C++ allocations including packet parsing.
+  NetEq, receive path and APM verification outputs matched the prior SDK.
