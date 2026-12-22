@@ -152,6 +152,20 @@ TEST_P(RtpPacketizerH264ModeTest, SingleNalu) {
   EXPECT_THAT(packets[0].payload(), ElementsAre(kIdr, 0xFF));
 }
 
+TEST_P(RtpPacketizerH264ModeTest, KeepsTrailingStartCodeWithoutNaluHeader) {
+  for (const size_t zeros : {2, 3}) {
+    std::vector<uint8_t> frame = {0, 0, 1, kIdr, 1};
+    frame.insert(frame.end(), zeros, 0);
+    frame.push_back(1);
+    RtpPacketizerH264 packetizer(frame, kNoLimits, GetParam());
+    auto packets = FetchAllPackets(&packetizer);
+    ASSERT_THAT(packets, SizeIs(1));
+    EXPECT_THAT(packets[0].payload(),
+                ElementsAreArray(std::span(frame).subspan(3)));
+    EXPECT_TRUE(packets[0].Marker());
+  }
+}
+
 TEST_P(RtpPacketizerH264ModeTest, SingleNaluTwoPackets) {
   RtpPacketizer::PayloadSizeLimits limits;
   limits.max_payload_len = kMaxPayloadSize;
@@ -257,6 +271,18 @@ TEST(RtpPacketizerH264Test, StapA) {
   EXPECT_THAT(payload.subspan(0, kLengthFieldLength),
               ElementsAre(0x1, 0x23));  // Size.
   EXPECT_THAT(payload.subspan(kLengthFieldLength), ElementsAreArray(nalus[2]));
+}
+
+TEST(RtpPacketizerH264Test, HandlesMixedStartCodesAndExtraZeros) {
+  const uint8_t frame[] = {0, 0, 1, kSps, 1,    0, 0, 3, 1,   0,
+                           0, 0, 0, 1,    kPps, 0, 0, 1, kIdr};
+  RtpPacketizerH264 packetizer(frame, kNoLimits,
+                               H264PacketizationMode::SingleNalUnit);
+  auto packets = FetchAllPackets(&packetizer);
+  ASSERT_THAT(packets, SizeIs(3));
+  EXPECT_THAT(packets[0].payload(), ElementsAre(kSps, 1, 0, 0, 3, 1, 0));
+  EXPECT_THAT(packets[1].payload(), ElementsAre(kPps));
+  EXPECT_THAT(packets[2].payload(), ElementsAre(kIdr));
 }
 
 TEST(RtpPacketizerH264Test, SingleNalUnitModeHasNoStapA) {

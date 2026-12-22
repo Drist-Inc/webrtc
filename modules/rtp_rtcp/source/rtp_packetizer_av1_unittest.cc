@@ -287,6 +287,21 @@ TEST(RtpPacketizerAv1Test, SplitSingleObuIntoManyPackets) {
   EXPECT_THAT(ReassembleFrame(payloads), ElementsAreArray(kFrame));
 }
 
+TEST(RtpPacketizerAv1Test, FragmentationAccountsForBothEndReductions) {
+  auto frame = BuildAv1Frame({
+      Av1Obu(kAv1ObuTypeFrame).WithPayload(std::vector<uint8_t>(260, 42)),
+  });
+  RtpPacketizer::PayloadSizeLimits limits;
+  limits.max_payload_len = 101;
+  limits.first_packet_reduction_len = 15;
+  limits.last_packet_reduction_len = 25;
+  auto packets = Packetize(frame, limits);
+  ASSERT_THAT(packets, SizeIs(4));
+  EXPECT_LE(packets.front().size(), 86u);
+  EXPECT_LE(packets.back().size(), 76u);
+  EXPECT_THAT(ReassembleFrame(packets), ElementsAreArray(frame));
+}
+
 TEST(RtpPacketizerAv1Test, SetMarkerBitForLastPacketInEndOfPictureFrame) {
   auto kFrame = BuildAv1Frame(
       {Av1Obu(kAv1ObuTypeFrame).WithPayload(std::vector<uint8_t>(200, 27))});

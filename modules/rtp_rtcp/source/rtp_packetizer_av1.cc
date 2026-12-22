@@ -76,7 +76,7 @@ RtpPacketizerAv1::RtpPacketizerAv1(std::span<const uint8_t> payload,
                                    bool is_last_frame_in_picture)
     : frame_type_(frame_type),
       obus_(ParseObus(payload)),
-      packets_(Packetize(obus_, limits)),
+      packets_(Packetize(obus_, limits.Sanitize())),
       is_last_frame_in_picture_(is_last_frame_in_picture) {}
 
 std::vector<RtpPacketizerAv1::Obu> RtpPacketizerAv1::ParseObus(
@@ -163,6 +163,17 @@ std::vector<RtpPacketizerAv1::Packet> RtpPacketizerAv1::PacketizeInternal(
   }
   // Aggregation header is present in all packets.
   limits.max_payload_len -= kAggregationHeaderSize;
+
+  // Reserve for the transmitted OBUs only. Length fields can still require
+  // extra packets, but the common single fragmented OBU needs one allocation.
+  int64_t obu_bytes = 0;
+  for (const Obu& obu : obus)
+    obu_bytes += obu.size;
+  if (obu_bytes > limits.max_payload_len) {
+    const int64_t bytes = obu_bytes + limits.first_packet_reduction_len +
+                          limits.last_packet_reduction_len;
+    packets.reserve(1 + (bytes - 1) / limits.max_payload_len);
+  }
 
   // Assemble packets. Push to current packet as much as it can hold before
   // considering next one. That would normally cause uneven distribution across

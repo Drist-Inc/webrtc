@@ -49,26 +49,26 @@ RtpPacketizerH264::RtpPacketizerH264(std::span<const uint8_t> payload,
     const size_t end = payload.size() - H264::kNaluShortStartSequenceSize;
     size_t prev_payload_start = 0;
     bool have_prev = false;
+    // Leave one byte after a start code for the NAL header.
     for (size_t i = 0; i < end;) {
-      if (payload[i + 2] > 1) {
-        i += 3;
-      } else if (payload[i + 2] == 1) {
-        if (payload[i + 1] == 0 && payload[i] == 0) {
-          size_t start_offset = i;
-          if (start_offset > 0 && payload[start_offset - 1] == 0) {
-            --start_offset;
-          }
-          if (have_prev) {
-            input_fragments.push_back(payload.subspan(
-                prev_payload_start, start_offset - prev_payload_start));
-          }
-          prev_payload_start = i + 3;
-          have_prev = true;
+      const auto* marker = static_cast<const uint8_t*>(
+          std::memchr(payload.data() + i + 2, 1, end - i));
+      if (!marker)
+        break;
+      i = static_cast<size_t>(marker - payload.data()) - 2;
+      if (payload[i + 1] == 0 && payload[i] == 0) {
+        size_t start_offset = i;
+        if (start_offset > 0 && payload[start_offset - 1] == 0) {
+          --start_offset;
         }
-        i += 3;
-      } else {
-        ++i;
+        if (have_prev) {
+          input_fragments.push_back(payload.subspan(
+              prev_payload_start, start_offset - prev_payload_start));
+        }
+        prev_payload_start = i + 3;
+        have_prev = true;
       }
+      i += 3;
     }
     if (have_prev) {
       input_fragments.push_back(payload.subspan(
