@@ -423,7 +423,7 @@ AudioMixer::Source::AudioFrameInfo ChannelReceive::GetAudioFrameWithInfo(
   RTC_DCHECK_RUNS_SERIALIZED(&audio_thread_race_checker_);
 
   Timestamp now = env_.clock().CurrentTime();
-  env_.event_log().Log(std::make_unique<RtcEventAudioPlayout>(remote_ssrc_));
+  LogRtcEvent<RtcEventAudioPlayout>(env_, remote_ssrc_);
 
   const bool report_histograms =
       ++audio_frame_interval_count_ >= kHistogramReportingInterval;
@@ -710,7 +710,7 @@ void ChannelReceive::OnRtpPacket(const RtpPacketReceived& packet) {
     auto cb = std::move(on_first_packet_);
     std::move(cb)(remote_ssrc_);
   }
-  env_.event_log().Log(std::make_unique<RtcEventRtpPacketIncoming>(packet));
+  LogRtcEvent<RtcEventRtpPacketIncoming>(env_, packet);
   Timestamp now = env_.clock().CurrentTime();
 
   last_received_rtp_timestamp_ = packet.Timestamp();

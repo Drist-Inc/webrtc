@@ -115,7 +115,7 @@ Environment EnvironmentFactory::CreateWithDefaults() && {
     Set(CreateDefaultTaskQueueFactory(field_trials_));
   }
   if (event_log_ == nullptr) {
-    Set(std::make_unique<RtcEventLogNull>());
+    Set(&webrtc_create_environment_internal::DefaultEventLog());
   }
 
   RTC_DCHECK(field_trials_ != nullptr);

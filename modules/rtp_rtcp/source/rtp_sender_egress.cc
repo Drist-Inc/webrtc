@@ -20,7 +20,6 @@
 
 #include "api/call/transport.h"
 #include "api/environment/environment.h"
-#include "api/rtc_event_log/rtc_event_log.h"
 #include "api/sequence_checker.h"
 #include "api/task_queue/pending_task_safety_flag.h"
 #include "api/task_queue/task_queue_base.h"
@@ -453,8 +452,8 @@ bool RtpSenderEgress::SendPacketToNetwork(const RtpPacketToSend& packet,
     return false;
   }
 
-  env_.event_log().Log(std::make_unique<RtcEventRtpPacketOutgoing>(
-      packet, pacing_info.probe_cluster_id));
+  LogRtcEvent<RtcEventRtpPacketOutgoing>(env_, packet,
+                                         pacing_info.probe_cluster_id);
   return true;
 }
 

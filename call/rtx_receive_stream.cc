@@ -12,7 +12,6 @@
 
 #include <cstdint>
 #include <map>
-#include <memory>
 #include <optional>
 #include <span>
 #include <utility>
@@ -121,8 +120,7 @@ void RtxReceiveStream::LogRtpPacketToEventLog(const RtpPacketReceived& packet,
   if (!env_) {
     return;
   }
-  env_->event_log().Log(
-      std::make_unique<RtcEventRtpPacketIncoming>(packet, osn));
+  LogRtcEvent<RtcEventRtpPacketIncoming>(*env_, packet, osn);
 }
 
 }  // namespace webrtc

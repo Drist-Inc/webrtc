@@ -172,7 +172,7 @@ void FlexfecReceiveStreamImpl::UnregisterFromTransport() {
 
 void FlexfecReceiveStreamImpl::OnRtpPacket(const RtpPacketReceived& packet) {
   RTC_DCHECK_RUN_ON(&packet_sequence_checker_);
-  env_.event_log().Log(std::make_unique<RtcEventRtpPacketIncoming>(packet));
+  LogRtcEvent<RtcEventRtpPacketIncoming>(env_, packet);
   if (!receiver_)
     return;
 

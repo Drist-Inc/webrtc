@@ -1451,7 +1451,7 @@ void Call::DeliverRtcpPacket(CopyOnWriteBuffer packet) {
   }
 
   if (rtcp_delivered) {
-    env_.event_log().Log(std::make_unique<RtcEventRtcpPacketIncoming>(packet));
+    LogRtcEvent<RtcEventRtcpPacketIncoming>(env_, packet);
   }
 }
 
@@ -1475,7 +1475,7 @@ void Call::DeliverRtpPacket(MediaType media_type,
   // Packets that are successfully demuxed are logged by their respective
   // streams. Packets that fail to demux are logged here.
   if (media_type != MediaType::AUDIO && media_type != MediaType::VIDEO) {
-    env_.event_log().Log(std::make_unique<RtcEventRtpPacketIncoming>(packet));
+    LogRtcEvent<RtcEventRtpPacketIncoming>(env_, packet);
     return;
   }
 
@@ -1490,7 +1490,7 @@ void Call::DeliverRtpPacket(MediaType media_type,
   }
 
   if (!undemuxable_packet_handler(packet)) {
-    env_.event_log().Log(std::make_unique<RtcEventRtpPacketIncoming>(packet));
+    LogRtcEvent<RtcEventRtpPacketIncoming>(env_, packet);
     return;
   }
 
@@ -1499,7 +1499,7 @@ void Call::DeliverRtpPacket(MediaType media_type,
     retry_sink->OnRtpPacket(packet);
     return;
   }
-  env_.event_log().Log(std::make_unique<RtcEventRtpPacketIncoming>(packet));
+  LogRtcEvent<RtcEventRtpPacketIncoming>(env_, packet);
   RTC_LOG(LS_INFO) << "Failed to demux packet " << packet.Ssrc();
 }
 

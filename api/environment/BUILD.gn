@@ -27,6 +27,7 @@ rtc_source_set("environment") {
     "../../system_wrappers",
     "../rtc_event_log",
     "../task_queue",
+    "//third_party/abseil-cpp/absl/base:no_destructor",
     "//third_party/abseil-cpp/absl/base:nullability",
   ]
 }

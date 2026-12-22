@@ -23,7 +23,6 @@
 #include "absl/strings/string_view.h"
 #include "api/call/transport.h"
 #include "api/environment/environment.h"
-#include "api/rtc_event_log/rtc_event_log.h"
 #include "api/rtp_headers.h"
 #include "api/units/data_rate.h"
 #include "api/units/time_delta.h"
@@ -517,8 +516,7 @@ int32_t RTCPSender::SendRTCP(const FeedbackState& feedback_state,
   auto callback = [&](std::span<const uint8_t> packet) {
     if (transport_->SendRtcp(packet, /*packet_options=*/{})) {
       error_code = 0;
-      env_.event_log().Log(
-          std::make_unique<RtcEventRtcpPacketOutgoing>(packet));
+      LogRtcEvent<RtcEventRtcpPacketOutgoing>(env_, packet);
     }
   };
   std::optional<PacketSender> sender;
@@ -771,8 +769,7 @@ void RTCPSender::SendCombinedRtcpPacket(
   RTC_DCHECK_LE(max_packet_size, IP_PACKET_SIZE);
   auto callback = [&](std::span<const uint8_t> packet) {
     if (transport_->SendRtcp(packet, /*packet_options=*/{})) {
-      env_.event_log().Log(
-          std::make_unique<RtcEventRtcpPacketOutgoing>(packet));
+      LogRtcEvent<RtcEventRtcpPacketOutgoing>(env_, packet);
     }
   };
   PacketSender sender(callback, max_packet_size);

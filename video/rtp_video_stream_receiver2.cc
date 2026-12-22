@@ -936,7 +936,7 @@ void RtpVideoStreamReceiver2::OnRtpPacket(const RtpPacketReceived& packet) {
 
   if (!packet.recovered()) {
     // Recovery packets (RTX or FlexFEC) are logged in their respective streams.
-    env_.event_log().Log(std::make_unique<RtcEventRtpPacketIncoming>(packet));
+    LogRtcEvent<RtcEventRtpPacketIncoming>(env_, packet);
   }
 
   if (!receiving_)

@@ -10,6 +10,7 @@
 
 #include "api/environment/environment.h"
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -105,6 +106,34 @@ TEST_F(EnvironmentTest, DefaultEnvironmentHasAllUtilities) {
               NotNull());
   env.event_log().Log(std::make_unique<FakeEvent>());
   env.field_trials().Lookup("WebRTC-Debugging-RtpDump");
+}
+
+TEST_F(EnvironmentTest, SkipsEventConstructionOnlyForDefaultLog) {
+  struct CountedEvent : FakeEvent {
+    explicit CountedEvent(int& count) { ++count; }
+  };
+  struct RecordingLog : RtcEventLog {
+    bool StartLogging(std::unique_ptr<RtcEventLogOutput>, int64_t) override {
+      return true;
+    }
+    void StopLogging() override {}
+    void Log(std::unique_ptr<RtcEvent> event) override {
+      last_event = std::move(event);
+    }
+    std::unique_ptr<RtcEvent> last_event;
+  } log;
+
+  int constructed = 0;
+  const Environment env = CreateEnvironment();
+  LogRtcEvent<CountedEvent>(env, constructed);
+  EXPECT_EQ(constructed, 0);
+
+  EnvironmentFactory factory(env);
+  factory.Set(&log);
+  LogRtcEvent<CountedEvent>(factory.Create(), constructed);
+  EXPECT_EQ(constructed, 1);
+  ASSERT_TRUE(log.last_event);
+  EXPECT_EQ(log.last_event->GetType(), RtcEvent::Type::FakeEvent);
 }
 
 TEST_F(EnvironmentTest, UsesProvidedUtilitiesWithOwnership) {

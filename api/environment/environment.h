@@ -19,8 +19,10 @@
 #ifndef API_ENVIRONMENT_ENVIRONMENT_H_
 #define API_ENVIRONMENT_ENVIRONMENT_H_
 
+#include <memory>
 #include <utility>
 
+#include "absl/base/no_destructor.h"
 #include "absl/base/nullability.h"
 #include "api/field_trials_view.h"
 #include "api/ref_counted_base.h"
@@ -117,6 +119,24 @@ class RTC_EXPORT Environment final {
   TaskQueueFactory* absl_nonnull task_queue_factory_;
   RtcEventLog* absl_nonnull event_log_;
 };
+
+namespace webrtc_create_environment_internal {
+// The stateless default log can outlive every Environment, including globals.
+inline RtcEventLogNull& DefaultEventLog() {
+  static absl::NoDestructor<RtcEventLogNull> log;
+  return *log;
+}
+}  // namespace webrtc_create_environment_internal
+
+// Only skip construction for the default sink. Real logs buffer events even
+// before StartLogging().
+template <typename Event, typename... Args>
+void LogRtcEvent(const Environment& env, Args&&... args) {
+  RtcEventLog& log = env.event_log();
+  if (&log != &webrtc_create_environment_internal::DefaultEventLog()) {
+    log.Log(std::make_unique<Event>(std::forward<Args>(args)...));
+  }
+}
 
 //------------------------------------------------------------------------------
 // Implementation details follow
