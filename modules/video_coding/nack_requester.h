@@ -13,8 +13,7 @@
 
 #include <stdint.h>
 
-#include <map>
-#include <set>
+#include <cstddef>
 #include <vector>
 
 #include "api/field_trials_view.h"
@@ -94,16 +93,51 @@ class NackRequester final : public NackRequesterBase {
   // as well as the meta data about when it should be nacked and how many times
   // we have tried to nack this packet.
   struct NackInfo {
-    uint16_t seq_num = 0;
-    uint16_t send_at_seq_num = 0;
     Timestamp sent_at_time = Timestamp::MinusInfinity();
     int retries = 0;
+    uint16_t seq_num = 0;
+    uint16_t send_at_seq_num = 0;
   };
+
+  using NackList = std::vector<NackInfo>;
+  using RecoveredList = std::vector<uint16_t>;
+
+  bool NackListEmpty() const RTC_EXCLUSIVE_LOCKS_REQUIRED(worker_thread_) {
+    return nack_list_head_ == nack_list_.size();
+  }
+  size_t NackListSize() const RTC_EXCLUSIVE_LOCKS_REQUIRED(worker_thread_) {
+    return nack_list_.size() - nack_list_head_;
+  }
+  bool RecoveredListEmpty() const RTC_EXCLUSIVE_LOCKS_REQUIRED(worker_thread_) {
+    return recovered_list_head_ == recovered_list_.size();
+  }
+  size_t RecoveredListSize() const
+      RTC_EXCLUSIVE_LOCKS_REQUIRED(worker_thread_) {
+    return recovered_list_.size() - recovered_list_head_;
+  }
+
+  NackList::iterator NackListLowerBound(uint16_t seq_num)
+      RTC_EXCLUSIVE_LOCKS_REQUIRED(worker_thread_);
+  void EraseNackPrefix(size_t count)
+      RTC_EXCLUSIVE_LOCKS_REQUIRED(worker_thread_);
+  void CompactNackList() RTC_EXCLUSIVE_LOCKS_REQUIRED(worker_thread_);
+  void MaybeReclaimNackCapacity() RTC_EXCLUSIVE_LOCKS_REQUIRED(worker_thread_);
+
+  RecoveredList::iterator RecoveredListLowerBound(uint16_t seq_num)
+      RTC_EXCLUSIVE_LOCKS_REQUIRED(worker_thread_);
+  bool RecoveredListContains(uint16_t seq_num) const
+      RTC_EXCLUSIVE_LOCKS_REQUIRED(worker_thread_);
+  void EraseRecoveredPrefix(size_t count)
+      RTC_EXCLUSIVE_LOCKS_REQUIRED(worker_thread_);
+  void CompactRecoveredList() RTC_EXCLUSIVE_LOCKS_REQUIRED(worker_thread_);
+  void MaybeReclaimRecoveredCapacity()
+      RTC_EXCLUSIVE_LOCKS_REQUIRED(worker_thread_);
 
   void AddPacketsToNack(uint16_t seq_num_start, uint16_t seq_num_end)
       RTC_EXCLUSIVE_LOCKS_REQUIRED(worker_thread_);
 
-  std::vector<uint16_t> GetNackBatch(NackFilterOptions options)
+  void FillNackBatch(NackFilterOptions options,
+                     std::vector<uint16_t>* nack_batch)
       RTC_EXCLUSIVE_LOCKS_REQUIRED(worker_thread_);
 
   // Update the reordering distribution.
@@ -120,17 +154,18 @@ class NackRequester final : public NackRequesterBase {
   NackSender* const nack_sender_;
   KeyFrameRequestSender* const keyframe_request_sender_;
 
-  // TODO(philipel): Some of the variables below are consistently used on a
-  // known thread (e.g. see `initialized_`). Those probably do not need
-  // synchronized access.
-  std::map<uint16_t, NackInfo, DescendingSeqNumComp<uint16_t>> nack_list_
-      RTC_GUARDED_BY(worker_thread_);
-  std::set<uint16_t, DescendingSeqNumComp<uint16_t>> recovered_list_
-      RTC_GUARDED_BY(worker_thread_);
+  // Contiguous sorted storage ordered by DescendingSeqNumComp<uint16_t>
+  // (oldest sequence number at `*_head_`, newest at `back()`).
+  NackList nack_list_ RTC_GUARDED_BY(worker_thread_);
+  size_t nack_list_head_ RTC_GUARDED_BY(worker_thread_) = 0;
+  RecoveredList recovered_list_ RTC_GUARDED_BY(worker_thread_);
+  size_t recovered_list_head_ RTC_GUARDED_BY(worker_thread_) = 0;
+  std::vector<uint16_t> nack_batch_scratch_ RTC_GUARDED_BY(worker_thread_);
   video_coding::Histogram reordering_histogram_ RTC_GUARDED_BY(worker_thread_);
   bool initialized_ RTC_GUARDED_BY(worker_thread_);
-  TimeDelta rtt_ RTC_GUARDED_BY(worker_thread_);
   uint16_t newest_seq_num_ RTC_GUARDED_BY(worker_thread_);
+  uint16_t pending_seq_num_nacks_ RTC_GUARDED_BY(worker_thread_) = 0;
+  TimeDelta rtt_ RTC_GUARDED_BY(worker_thread_);
 
   ScopedNackPeriodicProcessorRegistration processor_registration_;
 

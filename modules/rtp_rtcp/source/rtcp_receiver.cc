@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/container/inlined_vector.h"
 #include "api/environment/environment.h"
 #include "api/sequence_checker.h"
 #include "api/transport/network_types.h"
@@ -143,12 +144,13 @@ struct RTCPReceiver::PacketInformation {
 
   uint32_t remote_ssrc = 0;
   std::vector<uint16_t> nack_sequence_numbers;
-  std::vector<ReportBlockData> report_block_datas;
+  absl::InlinedVector<ReportBlockData, 2> report_block_datas;
   std::optional<TimeDelta> rtt;
   uint32_t receiver_estimated_max_bitrate_bps = 0;
   // A compound packet may contain several feedback packets of each kind.
-  std::vector<std::unique_ptr<rtcp::TransportFeedback>> transport_feedbacks;
-  std::vector<rtcp::CongestionControlFeedback> congestion_control_feedbacks;
+  absl::InlinedVector<rtcp::TransportFeedback, 1> transport_feedbacks;
+  absl::InlinedVector<rtcp::CongestionControlFeedback, 1>
+      congestion_control_feedbacks;
   std::optional<NetworkStateEstimate> network_state_estimate;
 };
 
@@ -323,6 +325,7 @@ RTCPReceiver::ConsumeReceivedXrReferenceTimeInfo() {
 std::vector<ReportBlockData> RTCPReceiver::GetLatestReportBlockData() const {
   std::vector<ReportBlockData> result;
   MutexLock lock(&rtcp_receiver_lock_);
+  result.reserve(received_report_blocks_.size());
   for (const auto& report : received_report_blocks_) {
     result.push_back(report.second);
   }
@@ -334,16 +337,12 @@ bool RTCPReceiver::ParseCompoundPacket(std::span<const uint8_t> packet,
   MutexLock lock(&rtcp_receiver_lock_);
 
   CommonHeader rtcp_block;
-  // If a sender report is received but no DLRR, we need to reset the
-  // roundTripTime stat according to the standard, see
+  // If a sender report is received for remote_ssrc_ without a DLRR in the same
+  // compound packet, reset the roundTripTime stat according to the standard,
+  // see
   // https://www.w3.org/TR/webrtc-stats/#dom-rtcremoteoutboundrtpstreamstats-roundtriptime
-  struct RtcpReceivedBlock {
-    bool sender_report = false;
-    bool dlrr = false;
-  };
-  // For each remote SSRC we store if we've received a sender report or a DLRR
-  // block.
-  flat_map<uint32_t, RtcpReceivedBlock> received_blocks;
+  bool received_remote_sender_report = false;
+  bool received_remote_dlrr = false;
   bool valid = true;
   for (auto next_block = packet.begin(); valid && next_block != packet.end();
        next_block =
@@ -359,7 +358,9 @@ bool RTCPReceiver::ParseCompoundPacket(std::span<const uint8_t> packet,
     switch (rtcp_block.type()) {
       case rtcp::SenderReport::kPacketType:
         valid = HandleSenderReport(rtcp_block, packet_information);
-        received_blocks[packet_information->remote_ssrc].sender_report = true;
+        if (valid && remote_ssrc_ == packet_information->remote_ssrc) {
+          received_remote_sender_report = true;
+        }
         break;
       case rtcp::ReceiverReport::kPacketType:
         valid = HandleReceiverReport(rtcp_block, packet_information);
@@ -371,8 +372,8 @@ bool RTCPReceiver::ParseCompoundPacket(std::span<const uint8_t> packet,
         bool contains_dlrr = false;
         uint32_t ssrc = 0;
         valid = HandleXr(rtcp_block, packet_information, contains_dlrr, ssrc);
-        if (contains_dlrr) {
-          received_blocks[ssrc].dlrr = true;
+        if (valid && contains_dlrr && remote_ssrc_ == ssrc) {
+          received_remote_dlrr = true;
         }
         break;
       }
@@ -450,12 +451,8 @@ bool RTCPReceiver::ParseCompoundPacket(std::span<const uint8_t> packet,
     return false;
   }
 
-  if (remote_ssrc_.has_value()) {
-    if (auto it = received_blocks.find(*remote_ssrc_);
-        it != received_blocks.end() && it->second.sender_report &&
-        !it->second.dlrr) {
-      non_sender_rtts_.Invalidate();
-    }
+  if (received_remote_sender_report && !received_remote_dlrr) {
+    non_sender_rtts_.Invalidate();
   }
 
   if (!receiver_only_ && packet_type_counter_observer_) {
@@ -894,16 +891,15 @@ bool RTCPReceiver::HandleFir(const CommonHeader& rtcp_block,
 void RTCPReceiver::HandleTransportFeedback(
     const CommonHeader& rtcp_block,
     PacketInformation* packet_information) {
-  std::unique_ptr<rtcp::TransportFeedback> transport_feedback(
-      new rtcp::TransportFeedback());
-  if (!transport_feedback->Parse(rtcp_block)) {
+  rtcp::TransportFeedback transport_feedback;
+  if (!transport_feedback.Parse(rtcp_block)) {
     ++num_skipped_packets_;
     // Application layer feedback message doesn't have a standard format.
     // Failing to parse it as transport feedback messages doesn't indicate an
     // invalid RTCP.
     return;
   }
-  uint32_t media_source_ssrc = transport_feedback->media_ssrc();
+  uint32_t media_source_ssrc = transport_feedback.media_ssrc();
   if (registered_ssrcs_.contains(media_source_ssrc)) {
     packet_information->packet_type_flags |= kRtcpTransportFeedback;
     packet_information->transport_feedbacks.push_back(
@@ -994,28 +990,37 @@ void RTCPReceiver::TriggerCallbacksFromRtcpPacket(
   }
 
   if (network_link_rtcp_observer_) {
-    Timestamp now = env_.clock().CurrentTime();
-    if (packet_information.packet_type_flags & kRtcpRemb) {
-      network_link_rtcp_observer_->OnReceiverEstimatedMaxBitrate(
-          now, DataRate::BitsPerSec(
-                   packet_information.receiver_estimated_max_bitrate_bps));
-    }
-    if (!packet_information.report_block_datas.empty()) {
-      network_link_rtcp_observer_->OnReport(
-          now, packet_information.report_block_datas);
-    }
-    if (packet_information.rtt.has_value()) {
-      network_link_rtcp_observer_->OnRttUpdate(now, *packet_information.rtt);
-    }
-    for (const std::unique_ptr<rtcp::TransportFeedback>& transport_feedback :
-         packet_information.transport_feedbacks) {
-      network_link_rtcp_observer_->OnTransportFeedback(now,
-                                                       *transport_feedback);
-    }
-    for (const rtcp::CongestionControlFeedback& congestion_control_feedback :
-         packet_information.congestion_control_feedbacks) {
-      network_link_rtcp_observer_->OnCongestionControlFeedback(
-          now, congestion_control_feedback);
+    const bool has_remb =
+        (packet_information.packet_type_flags & kRtcpRemb) != 0;
+    const bool has_reports = !packet_information.report_block_datas.empty();
+    const bool has_rtt = packet_information.rtt.has_value();
+    const bool has_twcc = !packet_information.transport_feedbacks.empty();
+    const bool has_ccfb =
+        !packet_information.congestion_control_feedbacks.empty();
+    if (has_remb || has_reports || has_rtt || has_twcc || has_ccfb) {
+      Timestamp now = env_.clock().CurrentTime();
+      if (has_remb) {
+        network_link_rtcp_observer_->OnReceiverEstimatedMaxBitrate(
+            now, DataRate::BitsPerSec(
+                     packet_information.receiver_estimated_max_bitrate_bps));
+      }
+      if (has_reports) {
+        network_link_rtcp_observer_->OnReport(
+            now, packet_information.report_block_datas);
+      }
+      if (has_rtt) {
+        network_link_rtcp_observer_->OnRttUpdate(now, *packet_information.rtt);
+      }
+      for (const rtcp::TransportFeedback& transport_feedback :
+           packet_information.transport_feedbacks) {
+        network_link_rtcp_observer_->OnTransportFeedback(now,
+                                                         transport_feedback);
+      }
+      for (const rtcp::CongestionControlFeedback& congestion_control_feedback :
+           packet_information.congestion_control_feedbacks) {
+        network_link_rtcp_observer_->OnCongestionControlFeedback(
+            now, congestion_control_feedback);
+      }
     }
   }
 

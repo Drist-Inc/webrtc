@@ -12,7 +12,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iterator>
+#include <span>
 #include <string>
 #include <utility>
 
@@ -48,6 +50,15 @@ size_t RemoveFromMultimapByValue(Container* multimap, const Value& value) {
 template <typename Map, typename Value>
 size_t RemoveFromMapByValue(Map* map, const Value& value) {
   return EraseIf(*map, [&](const auto& elem) { return elem.second == value; });
+}
+
+// Zero-copy equivalent of BaseRtpStringExtension::Parse.
+absl::string_view ParseStringExtensionView(std::span<const uint8_t> data) {
+  if (data.empty() || data[0] == 0) {
+    return {};
+  }
+  const char* cstr = reinterpret_cast<const char*>(data.data());
+  return absl::string_view(cstr, strnlen(cstr, data.size()));
 }
 
 }  // namespace
@@ -112,16 +123,19 @@ bool RtpDemuxerCriteria::IsValid() const {
 std::string RtpDemuxer::DescribePacket(const RtpPacketReceived& packet) {
   StringBuilder sb;
   sb << "PT=" << packet.PayloadType() << " SSRC=" << packet.Ssrc();
-  std::string mid;
-  if (packet.GetExtension<RtpMid>(&mid)) {
+  absl::string_view mid =
+      ParseStringExtensionView(packet.GetRawExtension<RtpMid>());
+  if (!mid.empty()) {
     sb << " MID=" << mid;
   }
-  std::string rsid;
-  if (packet.GetExtension<RtpStreamId>(&rsid)) {
+  absl::string_view rsid =
+      ParseStringExtensionView(packet.GetRawExtension<RtpStreamId>());
+  if (!rsid.empty()) {
     sb << " RSID=" << rsid;
   }
-  std::string rrsid;
-  if (packet.GetExtension<RepairedRtpStreamId>(&rrsid)) {
+  absl::string_view rrsid =
+      ParseStringExtensionView(packet.GetRawExtension<RepairedRtpStreamId>());
+  if (!rrsid.empty()) {
     sb << " RRSID=" << rrsid;
   }
   return sb.Release();
@@ -194,6 +208,7 @@ bool RtpDemuxer::AddSink(const RtpDemuxerCriteria& criteria,
   }
 
   RefreshKnownMids();
+  ClearFastCache();
 
   RTC_DLOG(LS_INFO) << "Added sink = " << sink << " for criteria " << criteria;
 
@@ -301,6 +316,7 @@ void RtpDemuxer::RemoveAllSinks() {
   match_any_sink_ = nullptr;
   mid_by_ssrc_.clear();
   rsid_by_ssrc_.clear();
+  ClearFastCache();
 }
 
 bool RtpDemuxer::RemoveSink(const RtpPacketSinkInterface* absl_nonnull sink) {
@@ -319,6 +335,7 @@ bool RtpDemuxer::RemoveSink(const RtpPacketSinkInterface* absl_nonnull sink) {
     ++num_removed;
   }
   RefreshKnownMids();
+  ClearFastCache();
   return num_removed > 0;
 }
 
@@ -353,42 +370,118 @@ RtpPacketSinkInterface* absl_nullable RtpDemuxer::ResolveSink(
 
   // RSID and RRID are routed to the same sinks. If an RSID is specified on a
   // repair packet, it should be ignored and the RRID should be used.
-  std::string packet_mid, packet_rsid;
-  bool has_mid = use_mid_ && packet.GetExtension<RtpMid>(&packet_mid);
-  bool has_rsid = packet.GetExtension<RepairedRtpStreamId>(&packet_rsid);
-  if (!has_rsid) {
-    has_rsid = packet.GetExtension<RtpStreamId>(&packet_rsid);
+  absl::string_view packet_mid;
+  if (use_mid_) {
+    packet_mid = ParseStringExtensionView(packet.GetRawExtension<RtpMid>());
   }
-  uint32_t ssrc = packet.Ssrc();
+  absl::string_view packet_rsid =
+      ParseStringExtensionView(packet.GetRawExtension<RepairedRtpStreamId>());
+  if (packet_rsid.empty()) {
+    packet_rsid =
+        ParseStringExtensionView(packet.GetRawExtension<RtpStreamId>());
+  }
+  const uint32_t ssrc = packet.Ssrc();
+  const bool no_header_ids = packet_mid.empty() && packet_rsid.empty();
+
+  // Steady-state fast path: packets without MID/RSID/RRSID header extensions
+  // whose SSRC has already been resolved and bound.
+  if (no_header_ids) {
+    if (last_fast_sink_ != nullptr && last_fast_ssrc_ == ssrc) {
+      return last_fast_sink_;
+    }
+    if (auto it = resolved_sink_by_ssrc_.find(ssrc);
+        it != resolved_sink_by_ssrc_.end()) {
+      last_fast_ssrc_ = ssrc;
+      last_fast_sink_ = it->second;
+      return it->second;
+    }
+  } else {
+    // Fast path when packet carries repeated MID/RSID extensions matching an
+    // already-latched and resolved SSRC: avoids known_mids_, sink_by_mid_,
+    // sink_by_mid_and_rsid_, and AddSsrcSinkBinding lookups.
+    RtpPacketSinkInterface* cached_sink = nullptr;
+    if (last_fast_sink_ != nullptr && last_fast_ssrc_ == ssrc) {
+      cached_sink = last_fast_sink_;
+    } else if (auto it = resolved_sink_by_ssrc_.find(ssrc);
+               it != resolved_sink_by_ssrc_.end()) {
+      cached_sink = it->second;
+    }
+    if (cached_sink != nullptr) {
+      bool mid_matches = packet_mid.empty();
+      if (!mid_matches) {
+        auto it = mid_by_ssrc_.find(ssrc);
+        mid_matches = (it != mid_by_ssrc_.end() && it->second == packet_mid);
+      }
+      bool rsid_matches = packet_rsid.empty();
+      if (mid_matches && !rsid_matches) {
+        auto it = rsid_by_ssrc_.find(ssrc);
+        rsid_matches = (it != rsid_by_ssrc_.end() && it->second == packet_rsid);
+      }
+      if (mid_matches && rsid_matches) {
+        last_fast_ssrc_ = ssrc;
+        last_fast_sink_ = cached_sink;
+        return cached_sink;
+      }
+    }
+  }
 
   // The BUNDLE spec says to drop any packets with unknown MIDs, even if the
   // SSRC is known/latched.
-  if (has_mid && known_mids_.find(packet_mid) == known_mids_.end()) {
+  if (!packet_mid.empty() &&
+      known_mids_.find(packet_mid) == known_mids_.end()) {
     return nullptr;
   }
 
   // Cache information we learn about SSRCs and IDs. We need to do this even if
   // there isn't a rule/sink yet because we might add an MID/RSID rule after
   // learning an MID/RSID<->SSRC association.
-
-  auto latch_ssrc_id = [ssrc](flat_map<uint32_t, std::string>& id_by_ssrc,
-                              const std::string* absl_nullable packet_id)
-      -> const std::string* absl_nullable {
-    if (packet_id != nullptr && id_by_ssrc.size() < kMaxSsrcBindings) {
-      id_by_ssrc[ssrc] = *packet_id;
-    } else if (auto it = id_by_ssrc.find(ssrc); it != id_by_ssrc.end()) {
-      if (packet_id != nullptr) {
-        it->second = *packet_id;
-      } else {
-        packet_id = &it->second;
+  bool binding_changed = false;
+  bool mid_persisted = packet_mid.empty();
+  bool rsid_persisted = packet_rsid.empty();
+  auto latch_ssrc_id = [ssrc, &binding_changed](
+                           flat_map<uint32_t, std::string>& id_by_ssrc,
+                           absl::string_view packet_id,
+                           bool& persisted) -> absl::string_view {
+    if (!packet_id.empty()) {
+      auto it = id_by_ssrc.find(ssrc);
+      if (it != id_by_ssrc.end()) {
+        if (it->second != packet_id) {
+          it->second.assign(packet_id.data(), packet_id.size());
+          binding_changed = true;
+        }
+        persisted = true;
+      } else if (id_by_ssrc.size() < kMaxSsrcBindings) {
+        id_by_ssrc.emplace(ssrc, std::string(packet_id));
+        binding_changed = true;
+        persisted = true;
       }
+      return packet_id;
     }
-    return packet_id;
+    auto it = id_by_ssrc.find(ssrc);
+    return it != id_by_ssrc.end() ? absl::string_view(it->second)
+                                  : absl::string_view();
   };
-  const std::string* mid =
-      latch_ssrc_id(mid_by_ssrc_, has_mid ? &packet_mid : nullptr);
-  const std::string* rsid =
-      latch_ssrc_id(rsid_by_ssrc_, has_rsid ? &packet_rsid : nullptr);
+  const absl::string_view mid =
+      latch_ssrc_id(mid_by_ssrc_, packet_mid, mid_persisted);
+  const absl::string_view rsid =
+      latch_ssrc_id(rsid_by_ssrc_, packet_rsid, rsid_persisted);
+  if (binding_changed) {
+    InvalidateFastCacheForSsrc(ssrc);
+  }
+
+  const bool can_cache = mid_persisted && rsid_persisted;
+  auto cache_and_return =
+      [this, ssrc, can_cache](RtpPacketSinkInterface* absl_nullable sink)
+      -> RtpPacketSinkInterface* absl_nullable {
+    if (can_cache && sink != nullptr &&
+        resolved_sink_by_ssrc_.size() < kMaxSsrcBindings &&
+        sink_by_ssrc_.contains(ssrc)) {
+      resolved_sink_by_ssrc_[ssrc] = sink;
+      last_fast_ssrc_ = ssrc;
+      last_fast_sink_ = sink;
+    }
+    return sink;
+  };
 
   // If MID and/or RSID is specified, prioritize that for demuxing the packet.
   // The motivation behind the BUNDLE algorithm is that we trust these are used
@@ -398,18 +491,18 @@ RtpPacketSinkInterface* absl_nullable RtpDemuxer::ResolveSink(
   //                   accepted if the packet's extended sequence number is
   //                   greater than that of the last SSRC mapping update.
   //                   https://tools.ietf.org/html/rfc7941#section-4.2.6
-  if (mid != nullptr) {
-    RtpPacketSinkInterface* sink_by_mid = ResolveSinkByMid(*mid, ssrc);
+  if (!mid.empty()) {
+    RtpPacketSinkInterface* sink_by_mid = ResolveSinkByMid(mid, ssrc);
     if (sink_by_mid != nullptr) {
-      return sink_by_mid;
+      return cache_and_return(sink_by_mid);
     }
 
     // RSID is scoped to a given MID if both are included.
-    if (rsid != nullptr) {
+    if (!rsid.empty()) {
       RtpPacketSinkInterface* sink_by_mid_rsid =
-          ResolveSinkByMidRsid(*mid, *rsid, ssrc);
+          ResolveSinkByMidRsid(mid, rsid, ssrc);
       if (sink_by_mid_rsid != nullptr) {
-        return sink_by_mid_rsid;
+        return cache_and_return(sink_by_mid_rsid);
       }
     }
 
@@ -420,10 +513,10 @@ RtpPacketSinkInterface* absl_nullable RtpDemuxer::ResolveSink(
   }
 
   // RSID can be used without MID as long as they are unique.
-  if (rsid != nullptr) {
-    RtpPacketSinkInterface* sink_by_rsid = ResolveSinkByRsid(*rsid, ssrc);
+  if (!rsid.empty()) {
+    RtpPacketSinkInterface* sink_by_rsid = ResolveSinkByRsid(rsid, ssrc);
     if (sink_by_rsid != nullptr) {
-      return sink_by_rsid;
+      return cache_and_return(sink_by_rsid);
     }
   }
 
@@ -431,13 +524,14 @@ RtpPacketSinkInterface* absl_nullable RtpDemuxer::ResolveSink(
   // between streams.
   const auto ssrc_sink_it = sink_by_ssrc_.find(ssrc);
   if (ssrc_sink_it != sink_by_ssrc_.end()) {
-    return ssrc_sink_it->second;
+    return cache_and_return(ssrc_sink_it->second);
   }
 
   if (use_payload_type_demuxing_) {
     // Legacy senders will only signal payload type.
     // Support that as a last resort.
-    return ResolveSinkByPayloadType(packet.PayloadType(), ssrc);
+    return cache_and_return(
+        ResolveSinkByPayloadType(packet.PayloadType(), ssrc));
   }
 
   return nullptr;
@@ -459,8 +553,7 @@ RtpPacketSinkInterface* absl_nullable RtpDemuxer::ResolveSinkByMidRsid(
     absl::string_view mid,
     absl::string_view rsid,
     uint32_t ssrc) {
-  const auto it = sink_by_mid_and_rsid_.find(
-      std::make_pair(std::string(mid), std::string(rsid)));
+  const auto it = sink_by_mid_and_rsid_.find(std::make_pair(mid, rsid));
   if (it != sink_by_mid_and_rsid_.end()) {
     RtpPacketSinkInterface* sink = it->second;
     AddSsrcSinkBinding(ssrc, sink);
@@ -516,6 +609,7 @@ void RtpDemuxer::AddSsrcSinkBinding(uint32_t ssrc,
     RTC_DLOG(LS_INFO) << "Updated sink = " << sink
                       << " binding with SSRC=" << ssrc;
     it->second = sink;
+    InvalidateFastCacheForSsrc(ssrc);
   }
 }
 

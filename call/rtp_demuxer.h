@@ -17,6 +17,7 @@
 #include <utility>
 
 #include "absl/base/nullability.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/strings/string_view.h"
 #include "rtc_base/checks.h"
 #include "rtc_base/containers/flat_map.h"
@@ -220,6 +221,37 @@ class RtpDemuxer {
       uint8_t payload_type,
       uint32_t ssrc);
 
+  struct MidRsidCompare {
+    using is_transparent = void;
+    bool operator()(const std::pair<std::string, std::string>& a,
+                    const std::pair<std::string, std::string>& b) const {
+      return a < b;
+    }
+    bool operator()(
+        const std::pair<std::string, std::string>& a,
+        const std::pair<absl::string_view, absl::string_view>& b) const {
+      return std::pair<absl::string_view, absl::string_view>(a.first,
+                                                             a.second) < b;
+    }
+    bool operator()(const std::pair<absl::string_view, absl::string_view>& a,
+                    const std::pair<std::string, std::string>& b) const {
+      return a <
+             std::pair<absl::string_view, absl::string_view>(b.first, b.second);
+    }
+  };
+
+  void ClearFastCache() {
+    resolved_sink_by_ssrc_.clear();
+    last_fast_sink_ = nullptr;
+  }
+
+  void InvalidateFastCacheForSsrc(uint32_t ssrc) {
+    if (last_fast_sink_ != nullptr && last_fast_ssrc_ == ssrc) {
+      last_fast_sink_ = nullptr;
+    }
+    resolved_sink_by_ssrc_.erase(ssrc);
+  }
+
   // Regenerate the known_mids_ set from information in the sink_by_mid_ and
   // sink_by_mid_and_rsid_ maps.
   void RefreshKnownMids();
@@ -238,7 +270,8 @@ class RtpDemuxer {
   flat_map<uint32_t, RtpPacketSinkInterface* absl_nonnull> sink_by_ssrc_;
   std::multimap<uint8_t, RtpPacketSinkInterface* absl_nonnull> sinks_by_pt_;
   flat_map<std::pair<std::string, std::string>,
-           RtpPacketSinkInterface* absl_nonnull>
+           RtpPacketSinkInterface* absl_nonnull,
+           MidRsidCompare>
       sink_by_mid_and_rsid_;
   flat_map<std::string, RtpPacketSinkInterface* absl_nonnull> sink_by_rsid_;
   flat_set<uint32_t> signaled_ssrcs_;
@@ -254,6 +287,13 @@ class RtpDemuxer {
   // removed we want to still remember these associations.
   flat_map<uint32_t, std::string> mid_by_ssrc_;
   flat_map<uint32_t, std::string> rsid_by_ssrc_;
+
+  // Fast-path cache for steady-state packets without MID/RSID/RRSID header
+  // extensions. Invalidated on sink changes or SSRC rebinding.
+  absl::flat_hash_map<uint32_t, RtpPacketSinkInterface* absl_nonnull>
+      resolved_sink_by_ssrc_;
+  uint32_t last_fast_ssrc_ = 0;
+  RtpPacketSinkInterface* absl_nullable last_fast_sink_ = nullptr;
 
   // Adds a binding from the SSRC to the given sink.
   void AddSsrcSinkBinding(uint32_t ssrc,

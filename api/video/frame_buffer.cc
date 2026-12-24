@@ -30,12 +30,21 @@ namespace webrtc {
 namespace {
 bool ValidReferences(const EncodedFrame& frame) {
   // All references must point backwards, and duplicates are not allowed.
-  for (size_t i = 0; i < frame.num_references; ++i) {
-    if (frame.references[i] >= frame.Id())
+  const size_t num_refs = frame.num_references;
+  if (num_refs == 0) {
+    return true;
+  }
+  const int64_t frame_id = frame.Id();
+  if (num_refs == 1) {
+    return frame.references[0] < frame_id;
+  }
+  for (size_t i = 0; i < num_refs; ++i) {
+    const int64_t ref = frame.references[i];
+    if (ref >= frame_id)
       return false;
 
-    for (size_t j = i + 1; j < frame.num_references; ++j) {
-      if (frame.references[i] == frame.references[j])
+    for (size_t j = i + 1; j < num_refs; ++j) {
+      if (ref == frame.references[j])
         return false;
     }
   }
@@ -107,11 +116,38 @@ bool FrameBuffer::InsertFrame(std::unique_ptr<EncodedFrame> frame) {
   }
 
   const int64_t frame_id = frame->Id();
-  auto insert_res =
-      frames_.emplace(frame_id, FrameInfo{.encoded_frame = std::move(frame)});
-  if (!insert_res.second) {
-    // Frame has already been inserted.
-    return false;
+  const bool append_to_end =
+      frames_.empty() || frames_.rbegin()->first < frame_id;
+  FrameIterator insert_it;
+  if (!spare_nodes_.empty()) {
+    FrameMap::node_type nh = std::move(spare_nodes_.back());
+    spare_nodes_.pop_back();
+    nh.key() = frame_id;
+    nh.mapped().encoded_frame = std::move(frame);
+    nh.mapped().continuous = false;
+    if (append_to_end) {
+      insert_it = frames_.insert(frames_.end(), std::move(nh));
+    } else {
+      auto insert_res = frames_.insert(std::move(nh));
+      if (!insert_res.inserted) {
+        insert_res.node.mapped().encoded_frame.reset();
+        spare_nodes_.push_back(std::move(insert_res.node));
+        // Frame has already been inserted.
+        return false;
+      }
+      insert_it = insert_res.position;
+    }
+  } else if (append_to_end) {
+    insert_it = frames_.emplace_hint(
+        frames_.end(), frame_id, FrameInfo{.encoded_frame = std::move(frame)});
+  } else {
+    auto insert_res =
+        frames_.emplace(frame_id, FrameInfo{.encoded_frame = std::move(frame)});
+    if (!insert_res.second) {
+      // Frame has already been inserted.
+      return false;
+    }
+    insert_it = insert_res.first;
   }
 
   if (frames_.size() == max_size_) {
@@ -119,7 +155,43 @@ bool FrameBuffer::InsertFrame(std::unique_ptr<EncodedFrame> frame) {
                          << " inserted, buffer is now full.";
   }
 
-  PropagateContinuity(insert_res.first);
+  if (frames_.size() == 1) {
+    // Common steady-state fast path: a single frame inserted into an empty
+    // buffer cannot reference any other buffered frame (references point
+    // strictly backwards), so continuity and decodability depend solely on
+    // decoded_frame_history_.
+    bool continuous = true;
+    for (int64_t reference : GetReferences(insert_it)) {
+      if (!decoded_frame_history_.WasDecoded(reference)) {
+        continuous = false;
+        break;
+      }
+    }
+    if (continuous) {
+      insert_it->second.continuous = true;
+      if (last_continuous_frame_id_ < frame_id) {
+        last_continuous_frame_id_ = frame_id;
+      }
+      if (IsLastFrameInTemporalUnit(insert_it)) {
+        num_continuous_temporal_units_++;
+        const uint32_t ts = GetTimestamp(insert_it);
+        new_continuous_temporal_units_.push_back(ts);
+        if (last_continuous_temporal_unit_frame_id_ < frame_id) {
+          last_continuous_temporal_unit_frame_id_ = frame_id;
+        }
+        next_decodable_temporal_unit_ = {.first_frame = insert_it,
+                                         .last_frame = insert_it};
+        decodable_temporal_units_info_ = {.next_rtp_timestamp = ts,
+                                          .last_rtp_timestamp = ts};
+        return true;
+      }
+    }
+    next_decodable_temporal_unit_.reset();
+    decodable_temporal_units_info_.reset();
+    return true;
+  }
+
+  PropagateContinuity(insert_it);
   FindNextAndLastDecodableTemporalUnit();
   return true;
 }
@@ -128,6 +200,20 @@ absl::InlinedVector<std::unique_ptr<EncodedFrame>, 4>
 FrameBuffer::ExtractNextDecodableTemporalUnit() {
   absl::InlinedVector<std::unique_ptr<EncodedFrame>, 4> res;
   if (!next_decodable_temporal_unit_) {
+    return res;
+  }
+
+  if (frames_.size() == 1) {
+    auto it = next_decodable_temporal_unit_->first_frame;
+    decoded_frame_history_.InsertDecoded(GetFrameId(it), GetTimestamp(it));
+    res.push_back(std::move(it->second.encoded_frame));
+    if (spare_nodes_.size() < kMaxSpareNodes) {
+      spare_nodes_.push_back(frames_.extract(it));
+    } else {
+      frames_.erase(it);
+    }
+    next_decodable_temporal_unit_.reset();
+    decodable_temporal_units_info_.reset();
     return res;
   }
 
@@ -148,11 +234,27 @@ void FrameBuffer::DropNextDecodableTemporalUnit() {
   }
 
   auto end_it = std::next(next_decodable_temporal_unit_->last_frame);
-  num_dropped_frames_ += std::count_if(
-      frames_.begin(), end_it,
-      [](const auto& f) { return f.second.encoded_frame != nullptr; });
+  for (auto it = frames_.begin(); it != end_it;) {
+    auto next_it = std::next(it);
+    if (it->second.encoded_frame != nullptr) {
+      ++num_dropped_frames_;
+    }
+    if (spare_nodes_.size() < kMaxSpareNodes) {
+      FrameMap::node_type nh = frames_.extract(it);
+      nh.mapped().encoded_frame.reset();
+      spare_nodes_.push_back(std::move(nh));
+    } else {
+      frames_.erase(it);
+    }
+    it = next_it;
+  }
 
-  frames_.erase(frames_.begin(), end_it);
+  if (frames_.empty()) {
+    next_decodable_temporal_unit_.reset();
+    decodable_temporal_units_info_.reset();
+    return;
+  }
+
   FindNextAndLastDecodableTemporalUnit();
 }
 
@@ -226,7 +328,7 @@ void FrameBuffer::FindNextAndLastDecodableTemporalUnit() {
   next_decodable_temporal_unit_.reset();
   decodable_temporal_units_info_.reset();
 
-  if (!last_continuous_temporal_unit_frame_id_) {
+  if (frames_.empty() || !last_continuous_temporal_unit_frame_id_) {
     return;
   }
 
@@ -251,9 +353,10 @@ void FrameBuffer::FindNextAndLastDecodableTemporalUnit() {
         // References always point to lower frame ids (see ValidReferences()),
         // and every buffered frame from `first_frame_it` up to `frame_it`
         // belongs to the current temporal unit.
+        const int64_t first_id = GetFrameId(first_frame_it);
         bool reference_in_temporal_unit =
-            reference >= GetFrameId(first_frame_it) &&
-            frames_.contains(reference);
+            reference >= first_id &&
+            (reference == first_id || frames_.contains(reference));
         if (!reference_in_temporal_unit &&
             !decoded_frame_history_.WasDecoded(reference)) {
           // A frame in the temporal unit has a non-decoded reference outside
@@ -283,6 +386,7 @@ void FrameBuffer::FindNextAndLastDecodableTemporalUnit() {
 
 void FrameBuffer::Clear() {
   frames_.clear();
+  spare_nodes_.clear();
   next_decodable_temporal_unit_.reset();
   decodable_temporal_units_info_.reset();
   last_continuous_frame_id_.reset();

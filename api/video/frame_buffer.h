@@ -95,8 +95,11 @@ class FrameBuffer {
   void FindNextAndLastDecodableTemporalUnit();
   void Clear();
 
+  static constexpr size_t kMaxSpareNodes = 8;
+
   const size_t max_size_;
   FrameMap frames_;
+  absl::InlinedVector<FrameMap::node_type, kMaxSpareNodes> spare_nodes_;
   std::optional<TemporalUnit> next_decodable_temporal_unit_;
   std::optional<DecodabilityInfo> decodable_temporal_units_info_;
   std::optional<int64_t> last_continuous_frame_id_;
