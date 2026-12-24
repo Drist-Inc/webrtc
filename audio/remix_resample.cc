@@ -13,6 +13,7 @@
 #include <array>
 #include <cstdint>
 
+#include "absl/base/attributes.h"
 #include "api/audio/audio_frame.h"
 #include "api/audio/audio_view.h"
 #include "audio/utility/audio_frame_operations.h"
@@ -21,6 +22,24 @@
 
 namespace webrtc {
 namespace voe {
+
+namespace {
+
+ABSL_ATTRIBUTE_NOINLINE void DownmixAndResample(
+    InterleavedView<const int16_t> src_data,
+    PushResampler<int16_t>* resampler,
+    AudioFrame* dst_frame) {
+  std::array<int16_t, AudioFrame::kMaxDataSizeSamples> downmixed_audio;
+  InterleavedView<int16_t> downmixed(downmixed_audio.data(),
+                                     src_data.samples_per_channel(),
+                                     dst_frame->num_channels_);
+  AudioFrameOperations::DownmixChannels(src_data, downmixed);
+  resampler->Resample(downmixed,
+                      dst_frame->mutable_data(dst_frame->samples_per_channel_,
+                                              dst_frame->num_channels_));
+}
+
+}  // namespace
 
 void RemixAndResample(const AudioFrame& src_frame,
                       PushResampler<int16_t>* resampler,
@@ -45,8 +64,7 @@ void RemixAndResample(InterleavedView<const int16_t> src_data,
   RTC_DCHECK_EQ(SampleRateToDefaultChannelSize(dst_frame->sample_rate_hz_),
                 dst_frame->samples_per_channel());
 
-  // Temporary buffer in case downmixing is required.
-  std::array<int16_t, AudioFrame::kMaxDataSizeSamples> downmixed_audio;
+  const bool same_sample_rate = (sample_rate_hz == dst_frame->sample_rate_hz_);
 
   // Downmix before resampling.
   if (src_data.num_channels() > dst_frame->num_channels_) {
@@ -55,25 +73,28 @@ void RemixAndResample(InterleavedView<const int16_t> src_data,
     RTC_DCHECK(dst_frame->num_channels_ == 1 || dst_frame->num_channels_ == 2)
         << "dst_frame->num_channels_: " << dst_frame->num_channels_;
 
-    InterleavedView<int16_t> downmixed(downmixed_audio.data(),
-                                       src_data.samples_per_channel(),
-                                       dst_frame->num_channels_);
-    AudioFrameOperations::DownmixChannels(src_data, downmixed);
-    src_data = downmixed;
+    if (same_sample_rate) {
+      AudioFrameOperations::DownmixChannels(
+          src_data, dst_frame->mutable_data(dst_frame->samples_per_channel_,
+                                            dst_frame->num_channels_));
+      return;
+    }
+    DownmixAndResample(src_data, resampler, dst_frame);
+    return;
   }
 
-  // TODO(yujo): for muted input frames, don't resample. Either 1) allow
-  // resampler to return output length without doing the resample, so we know
-  // how much to zero here; or 2) make resampler accept a hint that the input is
-  // zeroed.
-
-  // Stash away the originally requested number of channels. Then provide
-  // `dst_frame` as a target buffer with the same number of channels as the
-  // source.
-  auto original_dst_number_of_channels = dst_frame->num_channels_;
-  resampler->Resample(src_data,
-                      dst_frame->mutable_data(dst_frame->samples_per_channel_,
-                                              src_data.num_channels()));
+  // Fast path when input and output sample rates match (e.g. 48 kHz):
+  // copy directly without initializing or invoking PushResampler.
+  const size_t original_dst_number_of_channels = dst_frame->num_channels_;
+  if (same_sample_rate) {
+    auto dst = dst_frame->mutable_data(dst_frame->samples_per_channel_,
+                                       src_data.num_channels());
+    CopySamples(dst, src_data);
+  } else {
+    resampler->Resample(src_data,
+                        dst_frame->mutable_data(dst_frame->samples_per_channel_,
+                                                src_data.num_channels()));
+  }
 
   // Upmix after resampling.
   if (src_data.num_channels() == 1 && original_dst_number_of_channels == 2) {

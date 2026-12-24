@@ -1147,6 +1147,7 @@ rtc_library("socket") {
     ":callback_list_with_locks",
     ":checks",
     ":socket_address",
+    "../api:function_view",
     "../api/transport:ecn_marking",
     "../api/units:timestamp",
     "system:rtc_export",

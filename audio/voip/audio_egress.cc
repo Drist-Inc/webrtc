@@ -116,6 +116,16 @@ void AudioEgress::SetEncoderQueueSending(bool sending) {
 }
 
 void AudioEgress::SendAudioData(std::unique_ptr<AudioFrame> audio_frame) {
+  SendAudioDataImpl(std::move(audio_frame));
+}
+
+bool AudioEgress::SendPooledAudioData(PooledAudioFrame& audio_frame) {
+  SendAudioDataImpl(std::move(audio_frame));
+  return true;
+}
+
+template <typename FramePtr>
+void AudioEgress::SendAudioDataImpl(FramePtr audio_frame) {
   RTC_DCHECK_GT(audio_frame->samples_per_channel_, 0);
   RTC_DCHECK_LE(audio_frame->num_channels_, 8);
 

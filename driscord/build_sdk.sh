@@ -52,8 +52,8 @@ linux)
     OUT_DIR="${DRISCORD_WEBRTC_OUT_DIR:-$SOURCE_DIR/out/driscord-release}"
     SDK_ROOT="${DRISCORD_WEBRTC_SDK_ROOT:-$REPO_ROOT/.cache/webrtc-sdk-linux}"
     GCLIENT_TARGET_OS=""
-    GN_TARGET_ARGS='rtc_use_pipewire=true
-rtc_use_x11=true'
+    GN_TARGET_ARGS='rtc_use_pipewire=false
+rtc_use_x11=false'
     OUT_NAME="driscord-release"
     ARCHIVE_NAME="libwebrtc.a"
     BUILTINS_NAME=""
@@ -79,8 +79,7 @@ mac)
     SDK_ROOT="${DRISCORD_WEBRTC_SDK_ROOT:-$REPO_ROOT/.cache/webrtc-sdk-mac}"
     MACOS_SDK="${DRISCORD_MACOS_SDK:?the mac target needs DRISCORD_MACOS_SDK}"
     MACOS_SDK="$(cd "$MACOS_SDK" && pwd)"
-    for probe in "SDKSettings.json" \
-        "System/Library/Frameworks/ScreenCaptureKit.framework"; do
+    for probe in "SDKSettings.json"; do
         [ -e "$MACOS_SDK/$probe" ] \
             || die "$MACOS_SDK is not a macOS SDK: $probe is missing"
     done
@@ -92,11 +91,6 @@ try:
         print(plistlib.load(f)["ProductBuildVersion"])
 except OSError:
     print("")' "$MACOS_SDK/System/Library/CoreServices/SystemVersion.plist")"
-    case "$MACOS_SDK_VERSION" in
-    1[0-4].* | [0-9].*)
-        die "macOS SDK $MACOS_SDK_VERSION is too old; modules/desktop_capture needs 15 or newer"
-        ;;
-    esac
     GCLIENT_TARGET_OS="mac"
     GN_TARGET_ARGS="target_os=\"mac\"
 target_cpu=\"arm64\"
@@ -359,6 +353,7 @@ ffmpeg_branding="Chrome"
 rtc_use_h265=false
 rtc_libvpx_build_vp9=false
 rtc_include_legacy_audio_codecs=false
+rtc_include_desktop_capture=false
 rtc_include_video_capture=false
 rtc_include_scream_cc=false
 rtc_disable_trace_events=true
@@ -406,14 +401,19 @@ echo "==> Building ${BUILD_TARGETS[*]}..."
 
 ARCHIVE="$OUT_DIR/obj/$ARCHIVE_NAME"
 [ -f "$ARCHIVE" ] || die "GN completed but $ARCHIVE was not produced"
-# Include undefined symbols so a dangling high-bit-depth reference fails here too.
+# Include undefined symbols so dangling high-bit-depth or stripped-module references fail here too.
 "$SOURCE_DIR/third_party/llvm-build/Release+Asserts/bin/llvm-nm" --quiet -gj "$ARCHIVE" \
     | awk '/^_?dav1d_.*_8bpc/ { low=1 }
            /^_?dav1d_.*_16bpc/ { high_dav1d=1 }
            /^_?av1_highbd_inv_txfm_add_(sse4_1|avx2|neon)$/ { high_aom=1 }
            /^_?ff_h264_.*_10_(mmxext|sse2|ssse3|sse4|avx)$/ { high_h264=1 }
-           END { exit !(low && !high_dav1d && !high_aom && !high_h264) }' \
-    || die "Expected only 8-bit dav1d/H.264 and lowbd libaom in $ARCHIVE"
+           /DesktopCapturer/ { desktop_cap=1 }
+           /SharedScreenCastStream/ { screencast=1 }
+           /pw_stream_/ { pipewire=1 }
+           /libgav1/ { gav1=1 }
+           END { exit !(low && !high_dav1d && !high_aom && !high_h264 &&
+                        !desktop_cap && !screencast && !pipewire && !gav1) }' \
+    || die "Expected only 8-bit dav1d/H.264, lowbd libaom, and no desktop_capture/pipewire/libgav1 in $ARCHIVE"
 if [ "$TARGET" = android ]; then
     cp "$OUT_DIR/lib.java/sdk/android/libwebrtc.jar" "$OUT_DIR/libwebrtc.jar"
 fi

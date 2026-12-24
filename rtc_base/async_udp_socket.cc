@@ -65,6 +65,12 @@ AsyncUDPSocket::AsyncUDPSocket(const Environment& env,
       this, [this](Socket* socket) { OnConnectEvent(socket); });
 }
 
+AsyncUDPSocket::~AsyncUDPSocket() {
+  if (destroyed_flag_ != nullptr) {
+    *destroyed_flag_ = true;
+  }
+}
+
 SocketAddress AsyncUDPSocket::GetLocalAddress() const {
   return socket_->GetLocalAddress();
 }
@@ -110,6 +116,7 @@ int AsyncUDPSocket::SendTo(const void* pv,
 }
 
 int AsyncUDPSocket::Close() {
+  closed_ = true;
   return socket_->Close();
 }
 
@@ -140,6 +147,39 @@ void AsyncUDPSocket::OnConnectEvent(Socket* socket) {
 void AsyncUDPSocket::OnReadEvent(Socket* socket) {
   RTC_DCHECK(socket_.get() == socket);
   RTC_DCHECK_RUN_ON(&sequence_checker_);
+
+  bool destroyed = false;
+  bool* prev_destroyed = destroyed_flag_;
+  destroyed_flag_ = &destroyed;
+  struct DestroyedFlagGuard {
+    bool** slot;
+    bool* prev;
+    bool* flag;
+    ~DestroyedFlagGuard() {
+      if (!*flag) {
+        *slot = prev;
+      }
+    }
+  } destroyed_guard{&destroyed_flag_, prev_destroyed, &destroyed};
+
+  const int batch_res = socket_->RecvBatch(
+      [this, &destroyed](const Socket::ReceivedPacketView& packet) -> bool {
+        Timestamp arrival_time =
+            packet.arrival_time.has_value()
+                ? clock_aligner_.Align(*packet.arrival_time)
+                : env_.clock().CurrentTime();
+        NotifyPacketReceived(ReceivedIpPacket(
+            packet.payload, packet.source_address, arrival_time, packet.ecn));
+        return !destroyed && !closed_;
+      });
+  if (batch_res != -2) {
+    if (batch_res < 0 && !destroyed) {
+      SocketAddress local_addr = socket_->GetLocalAddress();
+      RTC_LOG(LS_INFO) << "AsyncUDPSocket[" << local_addr.ToSensitiveString()
+                       << "] receive failed with error " << socket_->GetError();
+    }
+    return;
+  }
 
   Socket::ReceiveBuffer receive_buffer(buffer_);
   int len = socket_->RecvFrom(receive_buffer);

@@ -17,9 +17,6 @@ specific_include_rules = {
   "timing\\.cc": [
     "+video/timing/default_video_jitter_timing.h",
   ],
-  "av1_qp_parser\\.cc": [
-    "+third_party/libgav1",
-  ],
   ".*test.*\\.cc": [
      "+media/base",
      "+media/engine",

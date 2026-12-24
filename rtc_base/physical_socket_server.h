@@ -14,6 +14,7 @@
 #include <cstddef>
 
 #include "api/async_dns_resolver.h"
+#include "api/function_view.h"
 #include "api/transport/ecn_marking.h"
 #include "api/units/time_delta.h"
 #include "rtc_base/checks.h"
@@ -104,6 +105,14 @@ class RTC_EXPORT PhysicalSocketServer : public SocketServer {
   void Remove(Dispatcher* dispatcher);
   void Update(Dispatcher* dispatcher);
 
+#if defined(WEBRTC_LINUX)
+  static constexpr size_t kMaxRecvBatchSize = 32;
+  static constexpr size_t kRecvSlotBytes = 64 * 1024;
+  struct RecvBatchState;
+  RecvBatchState* AcquireRecvBatchState();
+  void ReleaseRecvBatchState();
+#endif
+
  private:
   // The number of events to process with one call to "epoll_wait".
   static constexpr size_t kNumEpollEvents = 128;
@@ -156,6 +165,10 @@ class RTC_EXPORT PhysicalSocketServer : public SocketServer {
   // Are we currently in a select()/epoll()/WSAWaitForMultipleEvents loop?
   // Used for a DCHECK, because we don't support reentrant waiting.
   bool waiting_ = false;
+#if defined(WEBRTC_LINUX)
+  std::unique_ptr<RecvBatchState> recv_batch_state_;
+  bool recv_batch_in_use_ = false;
+#endif
 };
 
 class PhysicalSocket : public Socket {
@@ -192,6 +205,10 @@ class PhysicalSocket : public Socket {
                SocketAddress* out_addr,
                int64_t* timestamp) override;
   int RecvFrom(ReceiveBuffer& buffer) override;
+#if defined(WEBRTC_LINUX)
+  int RecvBatch(
+      FunctionView<bool(const ReceivedPacketView&)> on_packet) override;
+#endif
 
   int Listen(int backlog) override;
   Socket* Accept(SocketAddress* out_addr) override;

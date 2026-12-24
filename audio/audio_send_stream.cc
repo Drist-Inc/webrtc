@@ -429,6 +429,24 @@ void AudioSendStream::SendAudioData(std::unique_ptr<AudioFrame> audio_frame) {
   channel_send_->ProcessAndEncodeAudio(std::move(audio_frame));
 }
 
+bool AudioSendStream::SendPooledAudioData(PooledAudioFrame& audio_frame) {
+  RTC_CHECK_RUNS_SERIALIZED(&audio_capture_race_checker_);
+  RTC_DCHECK_GT(audio_frame->sample_rate_hz_, 0);
+  TRACE_EVENT0("webrtc", "AudioSendStream::SendAudioData");
+  double duration = static_cast<double>(audio_frame->samples_per_channel_) /
+                    audio_frame->sample_rate_hz_;
+  {
+    MutexLock lock(&audio_level_lock_);
+    audio_level_.ComputeLevel(*audio_frame, duration);
+  }
+  if (!channel_send_->ProcessAndEncodePooledAudio(audio_frame)) {
+    auto legacy_copy = std::make_unique<AudioFrame>();
+    legacy_copy->CopyFrom(*audio_frame);
+    channel_send_->ProcessAndEncodeAudio(std::move(legacy_copy));
+  }
+  return true;
+}
+
 bool AudioSendStream::SendTelephoneEvent(int payload_type,
                                          int payload_frequency,
                                          int event,

@@ -42,7 +42,7 @@ class AsyncUDPSocket : public AsyncPacketSocket {
 
   AsyncUDPSocket(const Environment& env,
                  absl_nonnull std::unique_ptr<Socket> socket);
-  ~AsyncUDPSocket() override = default;
+  ~AsyncUDPSocket() override;
 
   SocketAddress GetLocalAddress() const override;
   SocketAddress GetRemoteAddress() const override;
@@ -76,6 +76,8 @@ class AsyncUDPSocket : public AsyncPacketSocket {
   // address takes a system call.
   const size_t ip_overhead_bytes_;
   bool has_set_ect1_options_ = false;
+  bool closed_ = false;
+  bool* destroyed_flag_ = nullptr;
   Buffer buffer_ RTC_GUARDED_BY(sequence_checker_);
   ClockAligner clock_aligner_ RTC_GUARDED_BY(sequence_checker_);
 };

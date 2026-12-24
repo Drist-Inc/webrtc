@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -21,6 +22,7 @@
 #include "api/audio/audio_frame.h"
 #include "api/audio/audio_mixer.h"
 #include "api/audio/audio_view.h"
+#include "api/make_ref_counted.h"
 #include "audio/remix_resample.h"
 #include "audio/utility/audio_frame_operations.h"
 #include "call/audio_sender.h"
@@ -90,6 +92,17 @@ void Resample(const AudioFrame& frame,
   RTC_CHECK_EQ(destination.data().size(),
                frame.num_channels_ * target_number_of_samples_per_channel);
 
+  if (frame.sample_rate_hz_ == destination_sample_rate) {
+    if (frame.muted()) {
+      std::memset(destination.data().data(), 0,
+                  destination.data().size() * sizeof(int16_t));
+    } else {
+      std::memcpy(destination.data().data(), frame.data(),
+                  destination.data().size() * sizeof(int16_t));
+    }
+    return;
+  }
+
   // TODO(yujo): Add special case handling of muted frames.
   resampler->Resample(frame.data_view(), destination);
 }
@@ -107,6 +120,7 @@ AudioTransportImpl::AudioTransportImpl(
                       this->SendProcessedData(std::move(frame));
                     })
               : nullptr),
+      capture_frame_pool_(make_ref_counted<AudioFramePool>()),
       mixer_(mixer) {
   RTC_DCHECK(mixer);
 }
@@ -151,7 +165,25 @@ int32_t AudioTransportImpl::RecordedDataIsAvailable(
     swap_stereo_channels = swap_stereo_channels_;
   }
 
-  std::unique_ptr<AudioFrame> audio_frame(new AudioFrame());
+  if (async_audio_processing_) {
+    std::unique_ptr<AudioFrame> audio_frame(new AudioFrame());
+    InitializeCaptureFrame(sample_rate, send_sample_rate_hz, number_of_channels,
+                           send_num_channels, audio_frame.get());
+    voe::RemixAndResample(source, sample_rate, &capture_resampler_,
+                          audio_frame.get());
+    ProcessCaptureFrame(audio_delay_milliseconds, key_pressed,
+                        swap_stereo_channels, audio_processing_,
+                        audio_frame.get());
+    if (estimated_capture_time_ns) {
+      audio_frame->set_absolute_capture_timestamp_ms(
+          *estimated_capture_time_ns / 1000000);
+    }
+    RTC_DCHECK_GT(audio_frame->samples_per_channel_, 0);
+    async_audio_processing_->Process(std::move(audio_frame));
+    return 0;
+  }
+
+  PooledAudioFrame audio_frame = capture_frame_pool_->Acquire();
   InitializeCaptureFrame(sample_rate, send_sample_rate_hz, number_of_channels,
                          send_num_channels, audio_frame.get());
   voe::RemixAndResample(source, sample_rate, &capture_resampler_,
@@ -166,12 +198,34 @@ int32_t AudioTransportImpl::RecordedDataIsAvailable(
   }
 
   RTC_DCHECK_GT(audio_frame->samples_per_channel_, 0);
-  if (async_audio_processing_)
-    async_audio_processing_->Process(std::move(audio_frame));
-  else
-    SendProcessedData(std::move(audio_frame));
+  SendProcessedPooledData(std::move(audio_frame));
 
   return 0;
+}
+
+void AudioTransportImpl::SendProcessedPooledData(PooledAudioFrame audio_frame) {
+  TRACE_EVENT0("webrtc", "AudioTransportImpl::SendProcessedData");
+  RTC_DCHECK_GT(audio_frame->samples_per_channel_, 0);
+  MutexLock lock(&capture_lock_);
+  if (audio_senders_.empty())
+    return;
+
+  auto it = audio_senders_.begin();
+  while (++it != audio_senders_.end()) {
+    PooledAudioFrame audio_frame_copy = capture_frame_pool_->Acquire();
+    audio_frame_copy->CopyFrom(*audio_frame);
+    if (!(*it)->SendPooledAudioData(audio_frame_copy)) {
+      auto legacy_copy = std::make_unique<AudioFrame>();
+      legacy_copy->CopyFrom(*audio_frame);
+      (*it)->SendAudioData(std::move(legacy_copy));
+    }
+  }
+  // Send the original pooled frame to the first stream without copying.
+  if (!(*audio_senders_.begin())->SendPooledAudioData(audio_frame)) {
+    auto legacy_copy = std::make_unique<AudioFrame>();
+    legacy_copy->CopyFrom(*audio_frame);
+    (*audio_senders_.begin())->SendAudioData(std::move(legacy_copy));
+  }
 }
 
 void AudioTransportImpl::SendProcessedData(

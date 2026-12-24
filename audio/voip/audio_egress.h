@@ -119,6 +119,7 @@ class AudioEgress : public AudioSender, public AudioPacketizationCallback {
 
   // Implementation of AudioSender interface.
   void SendAudioData(std::unique_ptr<AudioFrame> audio_frame) override;
+  bool SendPooledAudioData(PooledAudioFrame& audio_frame) override;
 
   // Implementation of AudioPacketizationCallback interface.
   int32_t SendData(AudioFrameType frame_type,
@@ -128,6 +129,9 @@ class AudioEgress : public AudioSender, public AudioPacketizationCallback {
                    size_t payload_size) override;
 
  private:
+  template <typename FramePtr>
+  void SendAudioDataImpl(FramePtr audio_frame);
+
   // Posts the sending state to the encoder queue.
   void SetEncoderQueueSending(bool sending);
 

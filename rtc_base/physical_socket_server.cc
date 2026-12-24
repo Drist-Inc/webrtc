@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
@@ -66,6 +67,7 @@
 #if defined(WEBRTC_LINUX)
 #include <asm-generic/socket.h>
 #include <sys/epoll.h>
+#include <sys/socket.h>
 #endif
 
 #if defined(WEBRTC_WIN)
@@ -563,6 +565,151 @@ int PhysicalSocket::RecvFrom(ReceiveBuffer& buffer) {
   }
   return received;
 }
+
+#if defined(WEBRTC_LINUX)
+struct PhysicalSocketServer::RecvBatchState {
+  static constexpr size_t kControlBytes =
+      CMSG_SPACE(sizeof(struct timeval) + 5 * sizeof(int));
+
+  RecvBatchState()
+      : payload_storage(std::make_unique_for_overwrite<uint8_t[]>(
+            kMaxRecvBatchSize * kRecvSlotBytes)) {
+    for (size_t i = 0; i < kMaxRecvBatchSize; ++i) {
+      iovs[i].iov_base = payload_storage.get() + i * kRecvSlotBytes;
+      iovs[i].iov_len = kRecvSlotBytes;
+      msgs[i].msg_hdr = {};
+      msgs[i].msg_hdr.msg_name = &addrs[i];
+      msgs[i].msg_hdr.msg_namelen = sizeof(sockaddr_storage);
+      msgs[i].msg_hdr.msg_iov = &iovs[i];
+      msgs[i].msg_hdr.msg_iovlen = 1;
+      msgs[i].msg_hdr.msg_control = controls[i];
+      msgs[i].msg_hdr.msg_controllen = kControlBytes;
+      msgs[i].msg_len = 0;
+    }
+    dirty_count = 0;
+  }
+
+  void Prepare() {
+    for (size_t i = 0; i < dirty_count; ++i) {
+      msgs[i].msg_hdr.msg_namelen = sizeof(sockaddr_storage);
+      msgs[i].msg_hdr.msg_controllen = kControlBytes;
+      msgs[i].msg_hdr.msg_flags = 0;
+      msgs[i].msg_len = 0;
+    }
+  }
+
+  std::unique_ptr<uint8_t[]> payload_storage;
+  std::array<mmsghdr, kMaxRecvBatchSize> msgs = {};
+  std::array<iovec, kMaxRecvBatchSize> iovs = {};
+  std::array<sockaddr_storage, kMaxRecvBatchSize> addrs = {};
+  alignas(cmsghdr) uint8_t controls[kMaxRecvBatchSize][kControlBytes];
+  size_t dirty_count = 0;
+};
+
+PhysicalSocketServer::RecvBatchState*
+PhysicalSocketServer::AcquireRecvBatchState() {
+  if (recv_batch_in_use_) {
+    return nullptr;
+  }
+  if (!recv_batch_state_) {
+    recv_batch_state_ = std::make_unique<RecvBatchState>();
+  }
+  recv_batch_in_use_ = true;
+  return recv_batch_state_.get();
+}
+
+void PhysicalSocketServer::ReleaseRecvBatchState() {
+  RTC_DCHECK(recv_batch_in_use_);
+  recv_batch_in_use_ = false;
+}
+
+int PhysicalSocket::RecvBatch(
+    FunctionView<bool(const ReceivedPacketView&)> on_packet) {
+  if (!udp_ || ss_ == nullptr || s_ == INVALID_SOCKET) {
+    return -2;
+  }
+  static std::atomic<bool> recvmmsg_unsupported{false};
+  if (recvmmsg_unsupported.load(std::memory_order_relaxed)) {
+    return -2;
+  }
+  PhysicalSocketServer::RecvBatchState* state = ss_->AcquireRecvBatchState();
+  if (state == nullptr) {
+    return -2;
+  }
+  struct ScopedRelease {
+    PhysicalSocketServer* server;
+    ~ScopedRelease() { server->ReleaseRecvBatchState(); }
+  } release_guard{ss_};
+
+  state->Prepare();
+  const int count =
+      ::recvmmsg(s_, state->msgs.data(),
+                 static_cast<unsigned int>(
+                     PhysicalSocketServer::kMaxRecvBatchSize),
+                 MSG_DONTWAIT, nullptr);
+  if (count < 0) {
+    const int err = LAST_SYSTEM_ERROR;
+    state->dirty_count = PhysicalSocketServer::kMaxRecvBatchSize;
+    if (err == ENOSYS) {
+      recvmmsg_unsupported.store(true, std::memory_order_relaxed);
+      return -2;
+    }
+    SetError(err);
+    EnableEvents(DE_READ);
+    if (IsBlockingError(err)) {
+      return 0;
+    }
+    RTC_LOG_F(LS_VERBOSE) << "Error = " << err;
+    return -1;
+  }
+
+  state->dirty_count = std::min(static_cast<size_t>(count) + 1,
+                                PhysicalSocketServer::kMaxRecvBatchSize);
+  UpdateLastError();
+  EnableEvents(DE_READ);
+
+  // Snapshot read_ecn_ before invoking callbacks so `this` is not dereferenced
+  // if a callback closes or destroys the socket.
+  const bool read_ecn = read_ecn_;
+  int delivered = 0;
+  for (int i = 0; i < count; ++i) {
+    const unsigned int len = state->msgs[i].msg_len;
+    if (len == 0) {
+      continue;
+    }
+    ReceivedPacketView view;
+    view.payload = std::span<const uint8_t>(
+        state->payload_storage.get() +
+            static_cast<size_t>(i) * PhysicalSocketServer::kRecvSlotBytes,
+        len);
+    SocketAddressFromSockAddrStorage(state->addrs[i], &view.source_address);
+
+    msghdr& msg = state->msgs[i].msg_hdr;
+    for (cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr;
+         cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+      if (read_ecn) {
+        if ((cmsg->cmsg_type == IPV6_TCLASS &&
+             cmsg->cmsg_level == IPPROTO_IPV6) ||
+            (cmsg->cmsg_type == IP_TOS && cmsg->cmsg_level == IPPROTO_IP)) {
+          view.ecn = EcnFromDs(CMSG_DATA(cmsg)[0]);
+        }
+      }
+      if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_TIMESTAMP) {
+        timeval ts;
+        std::memcpy(&ts, CMSG_DATA(cmsg), sizeof(ts));
+        view.arrival_time =
+            Timestamp::Seconds(ts.tv_sec) + TimeDelta::Micros(ts.tv_usec);
+      }
+    }
+
+    ++delivered;
+    if (!on_packet(view)) {
+      break;
+    }
+  }
+  return delivered;
+}
+#endif  // defined(WEBRTC_LINUX)
 
 int PhysicalSocket::DoReadFromSocket(void* buffer,
                                      size_t length,

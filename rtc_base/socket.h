@@ -15,9 +15,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <utility>
 
 #include "absl/functional/any_invocable.h"
+#include "api/function_view.h"
 #include "api/transport/ecn_marking.h"
 #include "api/units/timestamp.h"
 #include "rtc_base/buffer.h"
@@ -94,6 +96,12 @@ class RTC_EXPORT Socket {
     EcnMarking ecn = EcnMarking::kNotEct;
     Buffer& payload;
   };
+  struct ReceivedPacketView {
+    std::span<const uint8_t> payload;
+    SocketAddress source_address;
+    std::optional<Timestamp> arrival_time;
+    EcnMarking ecn = EcnMarking::kNotEct;
+  };
   virtual ~Socket() {}
 
   Socket(const Socket&) = delete;
@@ -125,6 +133,13 @@ class RTC_EXPORT Socket {
   // Default implementation calls RecvFrom(void* ...) with 64Kbyte buffer.
   // Returns number of bytes received or a negative value on error.
   virtual int RecvFrom(ReceiveBuffer& buffer);
+  // Optional batch receive for datagram sockets. Invokes `on_packet` for each
+  // received datagram; returning false from `on_packet` stops delivery early.
+  // Returns >= 0 packets read, -1 on socket error, or -2 if unsupported.
+  virtual int RecvBatch(
+      FunctionView<bool(const ReceivedPacketView&)> /* on_packet */) {
+    return -2;
+  }
   virtual int Listen(int backlog) = 0;
   virtual Socket* Accept(SocketAddress* paddr) = 0;
   virtual int Close() = 0;

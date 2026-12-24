@@ -21,14 +21,13 @@
 #include "api/audio/audio_mixer.h"
 #include "api/audio/audio_processing.h"
 #include "api/scoped_refptr.h"
+#include "call/audio_sender.h"
 #include "common_audio/resampler/include/push_resampler.h"
 #include "modules/async_audio_processing/async_audio_processing.h"
 #include "rtc_base/synchronization/mutex.h"
 #include "rtc_base/thread_annotations.h"
 
 namespace webrtc {
-
-class AudioSender;
 
 class AudioTransportImpl : public AudioTransport {
  public:
@@ -80,6 +79,7 @@ class AudioTransportImpl : public AudioTransport {
 
  private:
   void SendProcessedData(std::unique_ptr<AudioFrame> audio_frame);
+  void SendProcessedPooledData(PooledAudioFrame audio_frame);
 
   // Shared.
   AudioProcessing* audio_processing_ = nullptr;
@@ -88,6 +88,7 @@ class AudioTransportImpl : public AudioTransport {
 
   // Thread-safe.
   const std::unique_ptr<AsyncAudioProcessing> async_audio_processing_;
+  const scoped_refptr<AudioFramePool> capture_frame_pool_;
 
   mutable Mutex capture_lock_;
   std::vector<AudioSender*> audio_senders_ RTC_GUARDED_BY(capture_lock_);

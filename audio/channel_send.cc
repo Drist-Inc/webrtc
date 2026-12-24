@@ -235,6 +235,7 @@ class ChannelSend : public ChannelSendInterface,
   // can go back to sleep and be prepared to deliver an new captured audio
   // packet.
   void ProcessAndEncodeAudio(std::unique_ptr<AudioFrame> audio_frame) override;
+  bool ProcessAndEncodePooledAudio(PooledAudioFrame& audio_frame) override;
 
   // E2EE Custom Audio Frame Encryption
   void SetFrameEncryptor(
@@ -267,6 +268,9 @@ class ChannelSend : public ChannelSendInterface,
   }
 
  private:
+  template <typename FramePtr>
+  void ProcessAndEncodeAudioImpl(FramePtr audio_frame);
+
   // From AudioPacketizationCallback in the ACM
   int32_t SendData(
       AudioFrameType frameType,
@@ -907,6 +911,16 @@ void ChannelSend::RtcpPacketTypesCounterUpdated(
 
 void ChannelSend::ProcessAndEncodeAudio(
     std::unique_ptr<AudioFrame> audio_frame) {
+  ProcessAndEncodeAudioImpl(std::move(audio_frame));
+}
+
+bool ChannelSend::ProcessAndEncodePooledAudio(PooledAudioFrame& audio_frame) {
+  ProcessAndEncodeAudioImpl(std::move(audio_frame));
+  return true;
+}
+
+template <typename FramePtr>
+void ChannelSend::ProcessAndEncodeAudioImpl(FramePtr audio_frame) {
   TRACE_EVENT0("webrtc", "ChannelSend::ProcessAndEncodeAudio");
 
   RTC_DCHECK_RUNS_SERIALIZED(&audio_thread_race_checker_);
@@ -939,21 +953,29 @@ void ChannelSend::ProcessAndEncodeAudio(
   timestamp_ += audio_frame->samples_per_channel_;
   last_capture_timestamp_ms_ = audio_frame->absolute_capture_timestamp_ms();
 
+#if RTC_METRICS_ENABLED
   // Profile time between when the audio frame is added to the task queue and
   // when the task is actually executed.
   Timestamp post_task_time = env_.clock().CurrentTime();
+#endif
   encoder_queue_->PostTask(
-      [this, post_task_time, audio_frame = std::move(audio_frame)]() mutable {
+      [this,
+#if RTC_METRICS_ENABLED
+       post_task_time,
+#endif
+       audio_frame = std::move(audio_frame)]() mutable {
         RTC_DCHECK_RUN_ON(&encoder_queue_checker_);
         if (!encoder_queue_is_active_.load()) {
           return;
         }
+#if RTC_METRICS_ENABLED
         // Measure time between when the audio frame is added to the task queue
         // and when the task is actually executed. Goal is to keep track of
         // unwanted extra latency added by the task queue.
         TimeDelta latency = post_task_time - env_.clock().CurrentTime();
         RTC_HISTOGRAM_COUNTS_10000("WebRTC.Audio.EncodingTaskQueueLatencyMs",
                                    latency.ms());
+#endif
 
         bool is_muted = InputMute();
         AudioFrameOperations::Mute(audio_frame.get(), previous_frame_muted_,
