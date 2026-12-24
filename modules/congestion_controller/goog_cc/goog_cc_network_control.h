@@ -84,6 +84,7 @@ class GoogCcNetworkController : public NetworkControllerInterface {
                                     Timestamp at_time);
   void UpdateCongestionWindowSize();
   PacerConfig GetPacingRates(Timestamp at_time) const;
+  void ResetScreenPacing(NetworkControlUpdate* update, Timestamp at_time);
   void SetNetworkStateEstimate(std::optional<NetworkStateEstimate> estimate);
 
   const Environment env_;
@@ -117,6 +118,9 @@ class GoogCcNetworkController : public NetworkControllerInterface {
 
   bool first_packet_sent_ = false;
   bool first_transport_feedback_received_ = false;
+  const bool low_latency_screen_pacing_;
+  bool screen_rtt_received_ = false;
+  bool clean_screen_feedback_ = false;
 
   std::optional<NetworkStateEstimate> estimate_;
 

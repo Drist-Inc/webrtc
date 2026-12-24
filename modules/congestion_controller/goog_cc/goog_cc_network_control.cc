@@ -126,6 +126,8 @@ GoogCcNetworkController::GoogCcNetworkController(NetworkControllerConfig config,
       acknowledged_bitrate_estimator_(
           AcknowledgedBitrateEstimatorInterface::Create(&env_.field_trials())),
       initial_config_(config),
+      low_latency_screen_pacing_(env_.field_trials().IsEnabled(
+          "WebRTC-LowLatencyScreenPacing")),
       last_loss_based_target_rate_(*config.constraints.starting_rate),
       last_pushback_target_rate_(last_loss_based_target_rate_),
       last_loss_base_state_(LossBasedState::kDelayBasedEstimate),
@@ -152,14 +154,18 @@ GoogCcNetworkController::~GoogCcNetworkController() {}
 NetworkControlUpdate GoogCcNetworkController::OnNetworkAvailability(
     NetworkAvailability msg) {
   NetworkControlUpdate update;
+  if (!msg.network_available)
+    ResetScreenPacing(&update, msg.at_time);
   update.probe_cluster_configs = probe_controller_->OnNetworkAvailability(msg);
   return update;
 }
 
 NetworkControlUpdate GoogCcNetworkController::OnNetworkRouteChange(
     NetworkRouteChange msg) {
+  NetworkControlUpdate update;
+  ResetScreenPacing(&update, msg.at_time);
   if (!msg.restart_bwe) {
-    return NetworkControlUpdate();
+    return update;
   }
   if (safe_reset_on_route_change_) {
     std::optional<DataRate> estimated_bitrate;
@@ -189,7 +195,6 @@ NetworkControlUpdate GoogCcNetworkController::OnNetworkRouteChange(
       &env_.field_trials(), &env_.event_log(), network_state_predictor_.get()));
   bandwidth_estimation_.OnRouteChange();
   probe_controller_->Reset(msg.at_time);
-  NetworkControlUpdate update;
   update.probe_cluster_configs = ResetConstraints(msg.constraints);
   MaybeTriggerOnNetworkChanged(&update, msg.at_time);
   return update;
@@ -264,6 +269,7 @@ NetworkControlUpdate GoogCcNetworkController::OnRoundTripTimeUpdate(
   if (delay_based_bwe_)
     delay_based_bwe_->OnRttUpdate(msg.round_trip_time);
   bandwidth_estimation_.UpdateRtt(msg.round_trip_time, msg.receive_time);
+  screen_rtt_received_ = true;
   return NetworkControlUpdate();
 }
 
@@ -431,11 +437,10 @@ NetworkControlUpdate GoogCcNetworkController::OnTransportPacketsFeedback(
   }
   TimeDelta max_feedback_rtt = TimeDelta::MinusInfinity();
   TimeDelta min_propagation_rtt = TimeDelta::PlusInfinity();
-  Timestamp max_recv_time = Timestamp::MinusInfinity();
-
-  std::vector<PacketResult> feedbacks = report.ReceivedWithSendInfo();
-  for (const auto& feedback : feedbacks)
-    max_recv_time = std::max(max_recv_time, feedback.receive_time);
+  const auto feedbacks = report.SortedByReceiveTime();
+  const Timestamp max_recv_time = feedbacks.empty()
+                                      ? Timestamp::MinusInfinity()
+                                      : feedbacks.back().receive_time;
 
   for (const auto& feedback : feedbacks) {
     if (feedback.ambiguous_receive_time) {
@@ -466,12 +471,11 @@ NetworkControlUpdate GoogCcNetworkController::OnTransportPacketsFeedback(
     probe_controller_->SetAlrEndedTime(report.feedback_time);
   }
   previously_in_alr_ = alr_start_time.has_value();
-  acknowledged_bitrate_estimator_->IncomingPacketFeedbackVector(
-      report.SortedByReceiveTime());
+  acknowledged_bitrate_estimator_->IncomingPacketFeedbackVector(feedbacks);
   auto acknowledged_bitrate = acknowledged_bitrate_estimator_->bitrate();
   bandwidth_estimation_.SetAcknowledgedRate(acknowledged_bitrate,
                                             report.feedback_time);
-  for (const auto& feedback : report.SortedByReceiveTime()) {
+  for (const auto& feedback : feedbacks) {
     if (feedback.sent_packet.pacing_info.probe_cluster_id !=
         PacedPacketInfo::kNotAProbe) {
       probe_bitrate_estimator_->HandleProbeAndEstimateBitrate(feedback);
@@ -525,6 +529,16 @@ NetworkControlUpdate GoogCcNetworkController::OnTransportPacketsFeedback(
   bandwidth_estimation_.UpdateLossBasedEstimator(
       report, result.delay_detector_state, probe_bitrate,
       alr_start_time.has_value());
+  if (low_latency_screen_pacing_) {
+    const bool clean =
+        screen_rtt_received_ && max_feedback_rtt.IsFinite() &&
+        feedbacks.size() == report.packet_feedbacks.size() &&
+        result.delay_detector_state != BandwidthUsage::kBwOverusing;
+    if (clean_screen_feedback_ != clean) {
+      clean_screen_feedback_ = clean;
+      update.pacer_config = GetPacingRates(report.feedback_time);
+    }
+  }
   if (result.updated) {
     // Update the estimate in the ProbeController, in case we want to probe.
     MaybeTriggerOnNetworkChanged(&update, report.feedback_time);
@@ -666,15 +680,33 @@ void GoogCcNetworkController::MaybeTriggerOnNetworkChanged(
   }
 }
 
+void GoogCcNetworkController::ResetScreenPacing(NetworkControlUpdate* update,
+                                                Timestamp at_time) {
+  // A preserved bandwidth estimate can still contain the previous path's RTT.
+  screen_rtt_received_ = false;
+  if (clean_screen_feedback_) {
+    clean_screen_feedback_ = false;
+    update->pacer_config = GetPacingRates(at_time);
+  }
+}
+
 PacerConfig GoogCcNetworkController::GetPacingRates(Timestamp at_time) const {
   // Pacing rate is based on target rate before congestion window pushback,
   // because we don't want to build queues in the pacer when pushback occurs.
+  // Drain large screen frames faster only on a responsive, uncongested path.
+  // Keep the encoder target, burst cap and explicit stream overrides unchanged.
+  const bool fast_screen =
+      clean_screen_feedback_ && last_estimated_fraction_loss_ == 0 &&
+      last_estimated_round_trip_time_ > TimeDelta::Zero() &&
+      last_estimated_round_trip_time_ <= TimeDelta::Millis(15) &&
+      last_pushback_target_rate_ >= last_loss_based_target_rate_ &&
+      last_loss_base_state_ == LossBasedState::kDelayBasedEstimate;
+  const double factor = (has_packet_feedback_ || first_transport_feedback_received_)
+                            ? kDefaultPaceMultiplierWithSendSideBwe
+                            : kDefaultPaceMultiplier;
   DataRate pacing_rate =
       std::max(min_total_allocated_bitrate_, last_loss_based_target_rate_) *
-      pacing_factor_.value_or(
-          (has_packet_feedback_ || first_transport_feedback_received_)
-              ? kDefaultPaceMultiplierWithSendSideBwe
-              : kDefaultPaceMultiplier);
+      pacing_factor_.value_or(fast_screen ? 3.0 : factor);
   if (limit_pacingfactor_by_upper_link_capacity_estimate_ && estimate_ &&
       estimate_->link_capacity_upper.IsFinite() &&
       pacing_rate > estimate_->link_capacity_upper) {
