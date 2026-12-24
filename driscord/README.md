@@ -194,3 +194,61 @@ Use a pinned CPU, alternate the order and compare medians over repeated runs.
 - H.264 locates Annex B delimiters with `memchr`. AV1 reserves packet space
   based on transmitted OBUs. Compare `h264_packetizer_bench --verify` and
   `rtp_video_send_bench --verify` with the previous SDK using `cmp`.
+
+## Round 6: binary size, video receive, GoogCC/SRTP and post-release RAM (`v160-driscord.8`)
+
+Built on top of `922814e789` (`WebRTC-LowLatencyScreenPacing`). All 11 `--verify`
+benchmarks are byte-identical (`cmp` exit 0) against `922814e789`, `tests/pacing.cpp`
+passes, and `driscord/codec_trim_verify.cc` verifies all 9 AV1, VP8, H.264 and
+MJPEG paths end-to-end.
+
+- **Binary size & static `.bss` trimming (`driscord/trim_third_party.py`, `driscord/build_sdk.sh`):**
+  - FFmpeg H.264 8-bit only (reject `bit_depth != 8` in `h264_ps.c`, strip
+    9/10/12/14-bit C templates and x86/aarch64 10-bit dispatch, stub `itut35.c`
+    / Dolby Vision / HDR10+ / AOM film grain / `crc.c`, compact `codec_desc.c` /
+    `options_table.h` / `pixdesc.c`, shrink 4:2:2 CAVLC DC table `32 KiB -> 1 KiB`).
+  - `libaom`: strip dead `highbd_{inv,fwd}_txfm_*` (keeping 8-bit `av1_lowbd_fwd_txfm`
+    SIMD intact), omit `216 KiB` `.rodata` `wedge_mask_buf` / `smooth_interintra_mask_buf`
+    (with stack fallback), drop 10/12-bit ratectrl `.bss` (`-42 KiB`), stub
+    `encoder_set_option` / `arg_defs.c`, and stub disabled trellis (`txb_rdopt.c` /
+    `av1_optimize_txb_2d_avx2`).
+  - `libvpx`: strip remaining VP9-only `vpx_dsp` modules and RTCD bindings;
+    `libjpeg_turbo`: strip JPEG encoder Huffman SIMD (`~100 KiB` `.rodata`) while
+    keeping 100% of MJPEG decode SIMD.
+  - Archive `libwebrtc.a`: `49.42 -> 46.84 MB` (`-2.46 MiB`, `.text` `-1.39 MiB` /
+    `-8.11%`, `.rodata` `-402 KiB` / `-9.38%`, `.data.rel.ro` `-92 KiB` / `-28.3%`,
+    `.bss` `-105 KiB` / `-27.3%`). Linked `rdp`: `28.65 -> 26.47 MB` (`-2.08 MiB`,
+    `.bss` `-29.5%`). Linked `driscord_client`: `116.22 -> 114.39 MB` (`-1.74 MiB`,
+    `.bss` `-106 KiB` / `-17.3%`).
+- **Video receive, NACK, FrameBuffer, RtpDemuxer, RTCP (`driscord/nack_framebuffer_bench.cc`):**
+  - `NackRequester` in-order fast path + flat sorted vector with `head_` offset
+    and packed `NackInfo`; `FrameBuffer` 8-slot `node_type` spare cache + 1-frame
+    fast paths; `RtpDemuxer` zero-copy `GetRawExtension` + transparent lookup +
+    1-entry MRU + `absl::flat_hash_map` SSRC cache; `RTCPReceiver` stack flags +
+    `InlinedVector` batches.
+  - 5-round alternating medians on pinned CPU 2 (Linux x86-64, Clang 23):
+    `nack_inorder` `8.96 -> 2.91 ns/op` (`-67.5%`), `nack_loss_burst` `13.89 -> 6.25 ns/op`
+    (`-55.0%`, allocs `8,571 -> 13`), `framebuffer_inorder` `56.68 -> 29.57 ns/op`
+    (`-47.8%`, `0` allocs), `framebuffer_svc_ooo` `109.83 -> 96.64 ns/op` (`-12.0%`,
+    `0` allocs), `demux_ssrc_steady` `60.50 -> 10.27 ns/op` (`-83.0%`, `0` allocs),
+    `demux_mid_rsid_ext` `134.75 -> 31.29 ns/op` (`-76.8%`, `0` allocs),
+    `rtcp_twcc_rr` `-10.0%` CPU / `-43.1%` alloc bytes, `rtcp_sr_nack_pli` `-8.5%` CPU /
+    `-52.2%` alloc bytes.
+- **GoogCC, DelayBasedBwe, SRTP/ICE transport & post-release RAM (`driscord/googcc_transport_bench.cc`):**
+  - `GoogCcNetworkController` + `DelayBasedBwe` span overload (removes redundant
+    `SortedByReceiveTime()` copy+sort), ring buffers in `RobustThroughputEstimator`,
+    `TrendlineEstimator`, `SendSideBandwidthEstimation`, and `feedback_max_rtts_`,
+    zero-alloc `LossBasedBweV2` / `ProbeBitrateEstimator` / `ProbeController`.
+  - `RtpTransport::DemuxPacket` static 12-byte `RtpPacketReceived` template avoids
+    per-packet 1,500 B `CopyOnWriteBuffer` allocation; `Connection::OnReadPacket`
+    inline RFC 5389 STUN pre-filter skips `IceMessage` setup on RTP/RTCP packets.
+  - `LibvpxVp8Encoder::Release()` frees `scaled_buffer_pools_` + `img_wrap`
+    (post-`Release()` retained RAM `987.1 -> 14.1 KiB`, `-98.6%`); `Dav1dDecoder::Decode()`
+    uses stack `Dav1dPicture` (`-25%` allocs, `-42.2%` bytes, `-4.9%` CPU);
+    `LibaomAv1Encoder::Release()` and `VideoStreamEncoderImpl::ShutdownOnEncoderQueue()`
+    clear retained buffers.
+  - 5-round alternating medians on pinned CPU 2: `googcc_clean_10k` `5352 -> 3344 ns/fb`
+    (`-37.5%`, internal allocs `195,573 -> 2`), `googcc_loss_10k` `5422 -> 3678 ns/fb`
+    (`-32.2%`, internal allocs `203,949 -> 2`), `delay_bwe_direct` `1157 -> 847 ns/fb`
+    (`-26.8%`, `61,785 -> 0` allocs), `srtp_transport_50k` `-3.2%` CPU (incl. AEAD-GCM),
+    allocs `-50.0%`, bytes `-55.3%`.
