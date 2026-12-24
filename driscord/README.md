@@ -252,3 +252,31 @@ MJPEG paths end-to-end.
     (`-32.2%`, internal allocs `203,949 -> 2`), `delay_bwe_direct` `1157 -> 847 ns/fb`
     (`-26.8%`, `61,785 -> 0` allocs), `srtp_transport_50k` `-3.2%` CPU (incl. AEAD-GCM),
     allocs `-50.0%`, bytes `-55.3%`.
+
+## Round 7: pure RTC engine (no desktop_capture/ADM/libgav1), pooled AudioFrame and UDP recvmmsg (`v160-driscord.9`)
+
+- **Native decoupling (`webrtc.gni`, `modules/audio_device/`, `driscord/build_sdk.sh`):**
+  - Added `rtc_include_desktop_capture=false` (+ `rtc_use_pipewire=false`,
+    `rtc_use_x11=false`) and `rtc_include_internal_audio_device=false` (retaining
+    `AudioDeviceDummy` / `TestAudioDeviceModule` for `kDummyAudio` and tests),
+    stripping all WebRTC screen capture, PipeWire, X11, and platform ADM backends
+    (Linux ALSA/Pulse, Windows WASAPI/ADM2, macOS CoreAudio).
+  - Replaced `third_party/libgav1` (`~200 KiB`) in `modules/video_coding/utility/av1_qp_parser.cc`
+    with a self-contained AV1 OBU header `base_q_idx` parser verified against
+    6 unit-test bitstreams and 36 real `libaom`-encoded keyframes/delta frames.
+  - Archive `libwebrtc.a`: `46.84 -> 45.77 MB` (`-1.02 MiB` vs `v160-driscord.8`,
+    `-3.48 MiB` cumulative vs `922814e789`; `.text` `-206.5 KiB`, `.rodata`
+    `-53.8 KiB`, `.data.rel.ro` `-25.2 KiB`). Extended `llvm-nm` archive gate
+    rejects any `DesktopCapturer`, `SharedScreenCastStream`, `pw_stream_`,
+    `libgav1`, or internal platform ADM symbols.
+- **Hotpath optimizations (`driscord/round7_bench.cc`):**
+  - Pooled `AudioFrame` recycling across `AudioTransportImpl` -> `ChannelSend`
+    plus 48 kHz zero-resample fast path: `audio_capture_1sender` allocs
+    `10,313 -> 313` (`-97.0%`), bytes `77.52 MB -> 160 KB` (`-99.79%`), CPU
+    `1919 -> 1770 ns/frame` (`-7.8%`); `audio_capture_2senders` `-8.4%` CPU,
+    bytes `155.04 MB -> 320 KB` (`-99.79%`); `audio_playout_48k_st` `0` allocs.
+  - Linux UDP `recvmmsg` batching in `PhysicalSocketServer` / `AsyncUDPSocket`
+    (preserving `SCM_TIMESTAMP` and ECN markings): `udp_burst_16` `2514 -> 1685 ns/pkt`
+    (`-33.0%`, `16x` fewer `epoll_wait` wakeups), `udp_burst_32` `2496 -> 1596 ns/pkt`
+    (`-36.1%`, `32x` fewer wakeups), `0` allocs. All 12 `--verify` traces match
+    `v160-driscord.8` byte-for-byte (`cmp` exit 0).
