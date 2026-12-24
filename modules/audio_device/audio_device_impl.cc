@@ -25,6 +25,7 @@
 #include "rtc_base/logging.h"
 #include "system_wrappers/include/metrics.h"
 
+#if !defined(WEBRTC_DUMMY_AUDIO_BUILD)
 #if defined(WEBRTC_WIN)
 #include "modules/audio_device/win/audio_device_core_win.h"
 #elif defined(WEBRTC_LINUX)
@@ -39,6 +40,7 @@
 #elif defined(WEBRTC_MAC)
 #include "modules/audio_device/mac/audio_device_mac.h"
 #endif
+#endif  // !defined(WEBRTC_DUMMY_AUDIO_BUILD)
 #if defined(WEBRTC_DUMMY_FILE_DEVICES)
 #include "modules/audio_device/dummy/file_audio_device.h"
 #include "modules/audio_device/dummy/file_audio_device_factory.h"

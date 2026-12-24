@@ -98,7 +98,7 @@ rtc_library("audio_device_name") {
 }
 
 rtc_library("windows_core_audio_utility") {
-  if (is_win && !build_with_chromium) {
+  if (is_win && !build_with_chromium && rtc_include_internal_audio_device) {
     sources = [
       "win/core_audio_utility_win.cc",
       "win/core_audio_utility_win.h",
@@ -126,7 +126,7 @@ rtc_library("windows_core_audio_utility") {
 # TODO(henrika): currently only supported on Windows.
 rtc_library("audio_device_module_from_input_and_output") {
   visibility = [ "*" ]
-  if (is_win && !build_with_chromium) {
+  if (is_win && !build_with_chromium && rtc_include_internal_audio_device) {
     sources = [
       "include/audio_device_factory.cc",
       "include/audio_device_factory.h",
@@ -307,11 +307,13 @@ rtc_library("audio_device_impl") {
   if (rtc_enable_android_aaudio) {
     defines += [ "WEBRTC_AUDIO_DEVICE_INCLUDE_ANDROID_AAUDIO" ]
   }
+  sources += [
+    "audio_device_impl.cc",
+    "audio_device_impl.h",
+  ]
   if (rtc_include_internal_audio_device) {
     sources += [
       "audio_device_data_observer.cc",
-      "audio_device_impl.cc",
-      "audio_device_impl.h",
       "include/audio_device_data_observer.h",
     ]
     if (is_android) {

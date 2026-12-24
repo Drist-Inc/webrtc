@@ -44,6 +44,7 @@
 #include "api/audio/audio_mixer.h"
 #include "api/audio_codecs/audio_encoder.h"
 #include "api/audio_codecs/audio_format.h"
+#include "api/call/transport.h"
 #include "api/crypto/crypto_options.h"
 #include "api/environment/environment.h"
 #include "api/environment/environment_factory.h"
@@ -66,7 +67,9 @@
 #include "audio/audio_transport_impl.h"
 #include "audio/channel_send.h"
 #include "call/audio_sender.h"
+#include "call/rtp_transport_controller_send_interface.h"
 #include "modules/audio_mixer/audio_mixer_impl.h"
+#include "modules/pacing/packet_router.h"
 #include "modules/video_coding/codecs/av1/libaom_av1_encoder.h"
 #include "modules/video_coding/include/video_codec_interface.h"
 #include "modules/video_coding/include/video_error_codes.h"
@@ -294,7 +297,7 @@ void VerifyAv1QpParser(const Environment& env, bool verbose) {
     // prefix (truncated tile data is fine because header parser stops at QP).
     std::vector<uint8_t> buf(std::begin(kAv1AsymQp26Prefix),
                              std::end(kAv1AsymQp26Prefix));
-    buf.resize(4154, 0);  // full OBU length declared by LEB128 0xb2 0x20 (4146)
+    buf.resize(4176, 0);  // 27 B prefix + 3 B OBU hdr + 4146 B LEB128 size
     auto p = Av1QpParser::Create();
     RTC_CHECK_EQ(p->Parse(buf).value_or(999), 26u);
   }
@@ -391,22 +394,38 @@ void VerifyAv1QpParser(const Environment& env, bool verbose) {
 // with exact CPU + allocation accounting and identical cross-SDK behavior).
 class ManualTaskQueue final : public TaskQueueBase {
  public:
+  class ScopedCurrent {
+   public:
+    explicit ScopedCurrent(ManualTaskQueue* q) : setter_(q) {}
+
+   private:
+    TaskQueueBase::CurrentTaskQueueSetter setter_;
+  };
+
   void Delete() override {
     Drain();
     delete this;
   }
 
+  void SetImmediate(bool immediate) { immediate_ = immediate; }
+
   void PostTaskImpl(absl::AnyInvocable<void() &&> task,
                     const PostTaskTraits&,
                     const Location&) override {
+    if (immediate_) {
+      CurrentTaskQueueSetter setter(this);
+      std::move(task)();
+      return;
+    }
     tasks_.push_back(std::move(task));
   }
 
-  void PostDelayedTaskImpl(absl::AnyInvocable<void() &&> task,
+  void PostDelayedTaskImpl(absl::AnyInvocable<void() &&> /*task*/,
                            TimeDelta,
                            const PostDelayedTaskTraits&,
                            const Location&) override {
-    tasks_.push_back(std::move(task));
+    // Ignore delayed/repeating timers (e.g. RTCP) since this manual queue
+    // only drains immediate posted audio frames without advancing time.
   }
 
   void Drain() {
@@ -420,6 +439,7 @@ class ManualTaskQueue final : public TaskQueueBase {
 
  private:
   std::deque<absl::AnyInvocable<void() &&>> tasks_;
+  bool immediate_ = false;
 };
 
 class ManualTaskQueueFactory final : public TaskQueueFactory {
@@ -430,6 +450,12 @@ class ManualTaskQueueFactory final : public TaskQueueFactory {
     auto* q = new ManualTaskQueue();
     queues_.push_back(q);
     return std::unique_ptr<TaskQueueBase, TaskQueueDeleter>(q);
+  }
+
+  void SetImmediateAll(bool immediate) const {
+    for (ManualTaskQueue* q : queues_) {
+      q->SetImmediate(immediate);
+    }
   }
 
   void DrainAll() const {
@@ -451,9 +477,85 @@ class NullTransport final : public Transport {
     rtp_hash = Fnv1a64(packet, rtp_hash);
     return true;
   }
-  bool SendRtcp(std::span<const uint8_t>) override { return true; }
+  bool SendRtcp(std::span<const uint8_t>, const PacketOptions&) override {
+    return true;
+  }
   uint64_t rtp_packets = 0;
   uint64_t rtp_hash = 14695981039346656037ULL;
+};
+
+class NullRtpPacketSender final : public RtpPacketSender {
+ public:
+  void EnqueuePackets(
+      std::vector<std::unique_ptr<RtpPacketToSend>>) override {}
+  void RemovePacketsForSsrc(uint32_t) override {}
+};
+
+class StubRtpTransportControllerSend final
+    : public RtpTransportControllerSendInterface {
+ public:
+  PacketRouter* packet_router() override { return &packet_router_; }
+  RtpVideoSenderInterface* CreateRtpVideoSender(
+      const std::map<uint32_t, RtpState>&,
+      const std::map<uint32_t, RtpPayloadState>&,
+      const RtpConfig&,
+      int,
+      Transport*,
+      const RtpSenderObservers&,
+      std::unique_ptr<FecController>,
+      const RtpSenderFrameEncryptionConfig&,
+      scoped_refptr<FrameTransformerInterface>) override {
+    return nullptr;
+  }
+  void DestroyRtpVideoSender(RtpVideoSenderInterface*) override {}
+  void RegisterSendingRtpStream(RtpRtcpInterface&) override {}
+  void DeRegisterSendingRtpStream(RtpRtcpInterface&) override {}
+  NetworkStateEstimateObserver* network_state_estimate_observer() override {
+    return nullptr;
+  }
+  RtpPacketSender* packet_sender() override { return &packet_sender_; }
+  void SetAllocatedSendBitrateLimits(BitrateAllocationLimits) override {}
+  void ReconfigureBandwidthEstimation(
+      const BandwidthEstimationSettings&) override {}
+  void SetQueueTimeLimit(int) override {}
+  StreamFeedbackProvider* GetStreamFeedbackProvider() override {
+    return nullptr;
+  }
+  void RegisterTargetTransferRateObserver(
+      TargetTransferRateObserver*) override {}
+  void OnNetworkRouteChanged(absl::string_view, const NetworkRoute&) override {}
+  void OnNetworkAvailability(bool) override {}
+  NetworkLinkRtcpObserver* GetRtcpObserver() override { return nullptr; }
+  int64_t GetPacerQueuingDelayMs() const override { return 0; }
+  std::optional<Timestamp> GetFirstPacketTime() const override {
+    return std::nullopt;
+  }
+  void EnablePeriodicAlrProbing(bool) override {}
+  void OnSentPacket(const SentPacketInfo&) override {}
+  void OnReceivedPacket(const ReceivedPacket&) override {}
+  void SetSdpBitrateParameters(const BitrateConstraints&) override {}
+  void SetClientBitratePreferences(const BitrateSettings&) override {}
+  void AccountForAudioPacketsInPacedSender(bool) override {}
+  void EnsureStarted() override {}
+  NetworkControllerInterface* GetNetworkController() override {
+    return nullptr;
+  }
+  void SetPreferredRtcpCcAckType(RtcpFeedbackType) override {}
+  std::optional<int> ReceivedCongestionControlFeedbackCount() const override {
+    return std::nullopt;
+  }
+  flat_map<uint32_t, ReceivedCongestionControlFeedbackStats>
+  GetCongestionControlFeedbackStatsPerSsrc() const override {
+    return {};
+  }
+  std::optional<int> ReceivedTransportCcFeedbackCount() const override {
+    return std::nullopt;
+  }
+  DataSize GetTransportOverhead() const override { return DataSize::Zero(); }
+
+ private:
+  PacketRouter packet_router_;
+  NullRtpPacketSender packet_sender_;
 };
 
 // Lightweight deterministic 48 kHz encoder so the benchmark isolates
@@ -471,9 +573,18 @@ class HashAudioEncoder final : public AudioEncoder {
   size_t Num10MsFramesInNextPacket() const override { return 1; }
   size_t Max10MsFramesInAPacket() const override { return 1; }
   int GetTargetBitrate() const override { return 64000; }
+  std::optional<std::pair<TimeDelta, TimeDelta>> GetFrameLengthRange()
+      const override {
+    return std::make_pair(TimeDelta::Millis(10), TimeDelta::Millis(10));
+  }
   void Reset() override {
     frame_count_ = 0;
     pcm_hash_ = 14695981039346656037ULL;
+  }
+
+  void SetTargetEvent(uint64_t target, Event* ev) {
+    target_frames_ = target;
+    target_event_ = ev;
   }
 
   uint64_t pcm_hash() const { return pcm_hash_; }
@@ -482,17 +593,17 @@ class HashAudioEncoder final : public AudioEncoder {
  protected:
   EncodedInfo EncodeImpl(uint32_t rtp_timestamp,
                          std::span<const int16_t> audio,
-                         Buffer* encoded) override {
+                         Buffer* /*encoded*/) override {
     pcm_hash_ = Fnv1a64Int16(audio, pcm_hash_);
     ++frame_count_;
-    // Emit a compact 8-byte digest payload representing this 10 ms frame.
-    uint8_t out[8];
-    uint64_t h = pcm_hash_;
-    std::memcpy(out, &h, sizeof(out));
-    encoded->AppendData(out, sizeof(out));
+    if (target_event_ && frame_count_ == target_frames_) {
+      target_event_->Set();
+    }
 
+    // Return 0 bytes so ACM exercises the full capture -> encoder_queue ->
+    // Add10MsData -> EncodeImpl path without RTPSenderAudio packet alloc noise.
     EncodedInfo info;
-    info.encoded_bytes = sizeof(out);
+    info.encoded_bytes = 0;
     info.encoded_timestamp = rtp_timestamp;
     info.payload_type = payload_type_;
     info.speech = true;
@@ -506,6 +617,8 @@ class HashAudioEncoder final : public AudioEncoder {
   const int payload_type_;
   uint64_t frame_count_ = 0;
   uint64_t pcm_hash_ = 14695981039346656037ULL;
+  uint64_t target_frames_ = 0;
+  Event* target_event_ = nullptr;
 };
 
 // AudioSender backed by real voe::ChannelSendInterface, mirroring
@@ -597,7 +710,7 @@ AudioBenchResult RunAudioBench(int warmup_frames, int measured_frames) {
   // Deterministic environment with ManualTaskQueueFactory.
   ManualTaskQueueFactory tq_factory;
   ManualTaskQueue network_queue;
-  TaskQueueBase::CurrentTaskQueueSetter net_setter(&network_queue);
+  ManualTaskQueue::ScopedCurrent net_setter(&network_queue);
 
   EnvironmentFactory env_factory;
   env_factory.Set(&tq_factory);
@@ -612,14 +725,15 @@ AudioBenchResult RunAudioBench(int warmup_frames, int measured_frames) {
 
   NullTransport net_tx1;
   NullTransport net_tx2;
+  StubRtpTransportControllerSend rtp_ctrl;
   CryptoOptions crypto;
 
   auto ch1 = voe::CreateChannelSend(
       env, &net_tx1, nullptr, nullptr, crypto, false, 5000, 0x1111,
-      std::nullopt, "", nullptr, nullptr);
+      std::nullopt, "", nullptr, &rtp_ctrl);
   auto ch2 = voe::CreateChannelSend(
       env, &net_tx2, nullptr, nullptr, crypto, false, 5000, 0x2222,
-      std::nullopt, "", nullptr, nullptr);
+      std::nullopt, "", nullptr, &rtp_ctrl);
 
   auto enc1_owned = std::make_unique<HashAudioEncoder>(48000, 2, 111);
   auto enc2_owned = std::make_unique<HashAudioEncoder>(48000, 2, 111);
@@ -628,6 +742,8 @@ AudioBenchResult RunAudioBench(int warmup_frames, int measured_frames) {
 
   ch1->SetEncoder(111, SdpAudioFormat("opus", 48000, 2), std::move(enc1_owned));
   ch2->SetEncoder(111, SdpAudioFormat("opus", 48000, 2), std::move(enc2_owned));
+  ch1->RegisterSenderCongestionControlObjects(&rtp_ctrl);
+  ch2->RegisterSenderCongestionControlObjects(&rtp_ctrl);
   ch1->StartSend();
   ch2->StartSend();
 
@@ -734,10 +850,15 @@ AudioBenchResult RunAudioBench(int warmup_frames, int measured_frames) {
   res.digest.play_muted_hash = muted_hash;
 
   // Clean shutdown of channels before queues are destroyed.
+  // Enable inline execution so ChannelSend::StopSend and ~ChannelSend
+  // synchronous Event::Wait flushes complete immediately on this thread.
+  tq_factory.DrainAll();
+  tq_factory.SetImmediateAll(true);
   transport.UpdateAudioSenders({}, 48000, 2);
   sender1.channel()->StopSend();
   sender2.channel()->StopSend();
-  tq_factory.DrainAll();
+  sender1.channel()->ResetSenderCongestionControlObjects();
+  sender2.channel()->ResetSenderCongestionControlObjects();
   tq_factory.ClearRegistry();
   return res;
 }
@@ -745,20 +866,22 @@ AudioBenchResult RunAudioBench(int warmup_frames, int measured_frames) {
 // Verify real multi-threaded capture -> encoder_queue recycling & teardown.
 void VerifyAudioMultithreaded() {
   ManualTaskQueue network_queue;
-  TaskQueueBase::CurrentTaskQueueSetter net_setter(&network_queue);
+  ManualTaskQueue::ScopedCurrent net_setter(&network_queue);
 
   Environment env = EnvironmentFactory().Create();
   auto mixer = AudioMixerImpl::Create();
   AudioTransportImpl transport(mixer.get(), nullptr, nullptr);
 
   NullTransport net_tx;
+  StubRtpTransportControllerSend rtp_ctrl;
   CryptoOptions crypto;
   auto ch = voe::CreateChannelSend(env, &net_tx, nullptr, nullptr, crypto,
                                    false, 5000, 0x3333, std::nullopt, "",
-                                   nullptr, nullptr);
+                                   nullptr, &rtp_ctrl);
   auto enc_owned = std::make_unique<HashAudioEncoder>(48000, 1, 111);
   HashAudioEncoder* enc = enc_owned.get();
   ch->SetEncoder(111, SdpAudioFormat("opus", 48000, 1), std::move(enc_owned));
+  ch->RegisterSenderCongestionControlObjects(&rtp_ctrl);
   ch->StartSend();
 
   ChannelAudioSender sender(std::move(ch));
@@ -770,20 +893,19 @@ void VerifyAudioMultithreaded() {
   }
   uint32_t new_mic_level = 0;
   constexpr int kFrames = 200;
+  Event all_encoded;
+  enc->SetTargetEvent(kFrames, &all_encoded);
   for (int i = 0; i < kFrames; ++i) {
     transport.RecordedDataIsAvailable(
         mono_pcm.data(), 480, 2, 1, 48000, 10, 0, 0, false, new_mic_level,
         static_cast<int64_t>(i) * 10'000'000LL);
   }
 
-  // Synchronize with encoder_queue_ via CallEncoder + StopSend.
-  Event done;
-  sender.channel()->CallEncoder([&](AudioEncoder*) { done.Set(); });
-  RTC_CHECK(done.Wait(TimeDelta::Seconds(5)));
+  RTC_CHECK(all_encoded.Wait(TimeDelta::Seconds(5)));
   RTC_CHECK_EQ(enc->frame_count(), static_cast<uint64_t>(kFrames));
-
   transport.UpdateAudioSenders({}, 48000, 1);
   sender.channel()->StopSend();
+  sender.channel()->ResetSenderCongestionControlObjects();
 }
 
 // ============================================================================
@@ -831,7 +953,7 @@ UdpBurstMetrics RunUdpBurst(int burst_size,
 
   rx->RegisterReceivedPacketCallback(
       [&](AsyncPacketSocket*, const ReceivedIpPacket& pkt) {
-        RTC_CHECK_EQ(pkt.source_address(), tx_addr);
+        RTC_CHECK(pkt.source_address() == tx_addr);
         RTC_CHECK_EQ(pkt.payload().size(), payload_bytes);
         if (record_hash) {
           payload_hash = Fnv1a64(pkt.payload(), payload_hash);
@@ -867,7 +989,11 @@ UdpBurstMetrics RunUdpBurst(int burst_size,
       const int64_t t0 = ThreadTimeNs();
       while (received < target) {
         ++waits;
-        RTC_CHECK(pss.Wait(TimeDelta::Millis(100), /*process_io=*/true));
+        const uint64_t before = received;
+        RTC_CHECK(pss.Wait(TimeDelta::Zero(), /*process_io=*/true));
+        if (received == before) {
+          RTC_CHECK(pss.Wait(TimeDelta::Millis(1), /*process_io=*/true));
+        }
       }
       rx_ns += ThreadTimeNs() - t0;
     }

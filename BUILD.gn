@@ -618,9 +618,7 @@ if (!build_with_chromium) {
       ]
     }
 
-    if (rtc_include_internal_audio_device) {
-      deps += [ "api/audio:create_audio_device_module" ]
-    }
+    deps += [ "api/audio:create_audio_device_module" ]
     if (!build_with_chromium) {
       if (is_android) {
         deps += [ "sdk/android" ]

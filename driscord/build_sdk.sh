@@ -353,6 +353,7 @@ ffmpeg_branding="Chrome"
 rtc_use_h265=false
 rtc_libvpx_build_vp9=false
 rtc_include_legacy_audio_codecs=false
+rtc_include_internal_audio_device=false
 rtc_include_desktop_capture=false
 rtc_include_video_capture=false
 rtc_include_scream_cc=false
@@ -411,9 +412,11 @@ ARCHIVE="$OUT_DIR/obj/$ARCHIVE_NAME"
            /SharedScreenCastStream/ { screencast=1 }
            /pw_stream_/ { pipewire=1 }
            /libgav1/ { gav1=1 }
+           /AudioDeviceLinux(Pulse|ALSA)|AudioDeviceMac|AudioDeviceWindowsCore/ { internal_adm=1 }
            END { exit !(low && !high_dav1d && !high_aom && !high_h264 &&
-                        !desktop_cap && !screencast && !pipewire && !gav1) }' \
-    || die "Expected only 8-bit dav1d/H.264, lowbd libaom, and no desktop_capture/pipewire/libgav1 in $ARCHIVE"
+                        !desktop_cap && !screencast && !pipewire && !gav1 &&
+                        !internal_adm) }' \
+    || die "Expected only 8-bit dav1d/H.264, lowbd libaom, and no desktop_capture/pipewire/libgav1/internal_adm in $ARCHIVE"
 if [ "$TARGET" = android ]; then
     cp "$OUT_DIR/lib.java/sdk/android/libwebrtc.jar" "$OUT_DIR/libwebrtc.jar"
 fi
