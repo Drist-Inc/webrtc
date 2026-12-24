@@ -15,6 +15,7 @@
 
 #include <memory>
 #include <optional>
+#include <span>
 #include <vector>
 
 #include "api/field_trials_view.h"
@@ -78,6 +79,13 @@ class DelayBasedBwe {
       std::optional<DataRate> probe_bitrate,
       std::optional<NetworkStateEstimate> network_estimate,
       bool in_alr);
+  Result IncomingPacketFeedbackVector(
+      Timestamp feedback_time,
+      std::span<const PacketResult> sorted_packet_feedbacks,
+      std::optional<DataRate> acked_bitrate,
+      std::optional<DataRate> probe_bitrate,
+      std::optional<NetworkStateEstimate> network_estimate,
+      bool in_alr);
   void OnRttUpdate(TimeDelta avg_rtt);
   bool LatestEstimate(std::vector<uint32_t>* ssrcs, DataRate* bitrate) const;
   void SetStartBitrate(DataRate start_bitrate);
@@ -128,6 +136,7 @@ class DelayBasedBwe {
   AimdRateControl rate_control_;
   DataRate prev_bitrate_;
   BandwidthUsage prev_state_;
+  std::vector<PacketResult> sorted_feedbacks_;
 };
 
 }  // namespace webrtc

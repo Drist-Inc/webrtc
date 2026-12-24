@@ -1003,6 +1003,8 @@ void VideoStreamEncoderImpl::ShutdownOnEncoderQueue() {
   encoder_ = nullptr;
   frame_cadence_adapter_ = nullptr;
   frame_instrumentation_generator_ = nullptr;
+  pending_frame_.reset();
+  pending_mapped_frames_.clear();
   for (auto& callback : encoder_configuration_callbacks_) {
     InvokeSetParametersCallback(callback, RTCError::OK());
   }

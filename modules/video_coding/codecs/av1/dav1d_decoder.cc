@@ -50,6 +50,8 @@ class ScopedDav1dData {
 
 class ScopedDav1dPicture : public RefCountedNonVirtual<ScopedDav1dPicture> {
  public:
+  ScopedDav1dPicture() = default;
+  explicit ScopedDav1dPicture(Dav1dPicture picture) : picture_(picture) {}
   ~ScopedDav1dPicture() { dav1d_picture_unref(&picture_); }
 
   Dav1dPicture& Picture() { return picture_; }
@@ -183,10 +185,8 @@ int32_t Dav1dDecoder::Decode(const EncodedImage& encoded_image,
       }
     }
 
-    scoped_refptr<ScopedDav1dPicture> scoped_dav1d_picture(
-        new ScopedDav1dPicture{});
-    get_picture_res =
-        dav1d_get_picture(context_, &scoped_dav1d_picture->Picture());
+    Dav1dPicture raw_picture = {};
+    get_picture_res = dav1d_get_picture(context_, &raw_picture);
     if (get_picture_res == DAV1D_ERR(EAGAIN)) {
       continue;
     }
@@ -201,8 +201,11 @@ int32_t Dav1dDecoder::Decode(const EncodedImage& encoded_image,
       RTC_LOG(LS_WARNING) << "Dav1dDecoder::Decode discarding picture "
                           << decoded_pictures << " with rtp timestamp "
                           << encoded_image.RtpTimestamp();
+      dav1d_picture_unref(&raw_picture);
       continue;
     }
+    scoped_refptr<ScopedDav1dPicture> scoped_dav1d_picture(
+        new ScopedDav1dPicture(raw_picture));
     if (int32_t res =
             OutputPicture(std::move(scoped_dav1d_picture), encoded_image);
         res != WEBRTC_VIDEO_CODEC_OK) {
@@ -262,7 +265,7 @@ int32_t Dav1dDecoder::OutputPicture(
         dav1d_picture.stride[1], static_cast<uint8_t*>(dav1d_picture.data[2]),
         dav1d_picture.stride[1],
         // To keep |scoped_dav1d_picture.Picture()| alive
-        [scoped_dav1d_picture] {});
+        [scoped_dav1d_picture = std::move(scoped_dav1d_picture)] {});
   } else if (dav1d_picture.p.layout == DAV1D_PIXEL_LAYOUT_I444) {
     wrapped_buffer = WrapI444Buffer(
         width, height, static_cast<uint8_t*>(dav1d_picture.data[0]),
@@ -270,7 +273,7 @@ int32_t Dav1dDecoder::OutputPicture(
         dav1d_picture.stride[1], static_cast<uint8_t*>(dav1d_picture.data[2]),
         dav1d_picture.stride[1],
         // To keep |scoped_dav1d_picture.Picture()| alive
-        [scoped_dav1d_picture] {});
+        [scoped_dav1d_picture = std::move(scoped_dav1d_picture)] {});
   } else {
     // Only accept I420 or I444 pixel format.
     RTC_LOG(LS_ERROR) << "Dav1dDecoder::Decode unhandled pixel layout: "

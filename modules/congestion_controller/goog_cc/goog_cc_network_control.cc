@@ -195,6 +195,8 @@ NetworkControlUpdate GoogCcNetworkController::OnNetworkRouteChange(
       &env_.field_trials(), &env_.event_log(), network_state_predictor_.get()));
   bandwidth_estimation_.OnRouteChange();
   probe_controller_->Reset(msg.at_time);
+  sorted_feedbacks_.clear();
+  sorted_feedbacks_.shrink_to_fit();
   update.probe_cluster_configs = ResetConstraints(msg.constraints);
   MaybeTriggerOnNetworkChanged(&update, msg.at_time);
   return update;
@@ -241,7 +243,7 @@ NetworkControlUpdate GoogCcNetworkController::OnProcessInterval(
                                       probes.begin(), probes.end());
 
   if (rate_control_settings_.UseCongestionWindow() &&
-      !feedback_max_rtts_.empty()) {
+      feedback_max_rtts_count_ > 0) {
     UpdateCongestionWindowSize();
   }
   if (congestion_window_pushback_controller_ && current_data_window_) {
@@ -401,7 +403,8 @@ NetworkControlUpdate GoogCcNetworkController::OnTransportLossReport(
 
 void GoogCcNetworkController::UpdateCongestionWindowSize() {
   TimeDelta min_feedback_max_rtt = TimeDelta::Millis(
-      *std::min_element(feedback_max_rtts_.begin(), feedback_max_rtts_.end()));
+      *std::min_element(feedback_max_rtts_.begin(),
+                        feedback_max_rtts_.begin() + feedback_max_rtts_count_));
 
   const DataSize kMinCwnd = DataSize::Bytes(2 * 1500);
   TimeDelta time_window =
@@ -437,7 +440,35 @@ NetworkControlUpdate GoogCcNetworkController::OnTransportPacketsFeedback(
   }
   TimeDelta max_feedback_rtt = TimeDelta::MinusInfinity();
   TimeDelta min_propagation_rtt = TimeDelta::PlusInfinity();
-  const auto feedbacks = report.SortedByReceiveTime();
+  bool all_received_and_sorted = true;
+  for (size_t i = 0; i < report.packet_feedbacks.size(); ++i) {
+    const PacketResult& fb = report.packet_feedbacks[i];
+    if (!fb.IsReceived() ||
+        (i > 0 && PacketResult::ReceiveTimeOrder()(
+                      fb, report.packet_feedbacks[i - 1]))) {
+      all_received_and_sorted = false;
+      break;
+    }
+  }
+  const std::vector<PacketResult>* feedbacks_ptr = &report.packet_feedbacks;
+  if (!all_received_and_sorted) {
+    sorted_feedbacks_.clear();
+    if (sorted_feedbacks_.capacity() < report.packet_feedbacks.size()) {
+      sorted_feedbacks_.reserve(report.packet_feedbacks.size());
+    }
+    for (const PacketResult& fb : report.packet_feedbacks) {
+      if (fb.IsReceived()) {
+        sorted_feedbacks_.push_back(fb);
+      }
+    }
+    if (!std::is_sorted(sorted_feedbacks_.begin(), sorted_feedbacks_.end(),
+                        PacketResult::ReceiveTimeOrder())) {
+      std::sort(sorted_feedbacks_.begin(), sorted_feedbacks_.end(),
+                PacketResult::ReceiveTimeOrder());
+    }
+    feedbacks_ptr = &sorted_feedbacks_;
+  }
+  const auto& feedbacks = *feedbacks_ptr;
   const Timestamp max_recv_time = feedbacks.empty()
                                       ? Timestamp::MinusInfinity()
                                       : feedbacks.back().receive_time;
@@ -455,10 +486,13 @@ NetworkControlUpdate GoogCcNetworkController::OnTransportPacketsFeedback(
   }
 
   if (max_feedback_rtt.IsFinite()) {
-    feedback_max_rtts_.push_back(max_feedback_rtt.ms());
-    const size_t kMaxFeedbackRttWindow = 32;
-    if (feedback_max_rtts_.size() > kMaxFeedbackRttWindow)
-      feedback_max_rtts_.pop_front();
+    if (feedback_max_rtts_count_ < kMaxFeedbackRttWindow) {
+      feedback_max_rtts_[feedback_max_rtts_count_++] = max_feedback_rtt.ms();
+    } else {
+      feedback_max_rtts_[feedback_max_rtts_head_] = max_feedback_rtt.ms();
+      feedback_max_rtts_head_ =
+          (feedback_max_rtts_head_ + 1) % kMaxFeedbackRttWindow;
+    }
     // TODO(srte): Use time since last unacknowledged packet.
     bandwidth_estimation_.UpdatePropagationRtt(report.feedback_time,
                                                min_propagation_rtt);
@@ -513,8 +547,8 @@ NetworkControlUpdate GoogCcNetworkController::OnTransportPacketsFeedback(
 
   DelayBasedBwe::Result result;
   result = delay_based_bwe_->IncomingPacketFeedbackVector(
-      report, acknowledged_bitrate, probe_bitrate, estimate_,
-      alr_start_time.has_value());
+      report.feedback_time, feedbacks, acknowledged_bitrate, probe_bitrate,
+      estimate_, alr_start_time.has_value());
 
   if (result.updated) {
     if (result.probe) {
@@ -583,8 +617,8 @@ void GoogCcNetworkController::SetNetworkStateEstimate(
   estimate_ = estimate;
   if (estimate_ && (!prev_estimate ||
                     estimate_->update_time != prev_estimate->update_time)) {
-    env_.event_log().Log(std::make_unique<RtcEventRemoteEstimate>(
-        estimate_->link_capacity_lower, estimate_->link_capacity_upper));
+    LogRtcEvent<RtcEventRemoteEstimate>(env_, estimate_->link_capacity_lower,
+                                        estimate_->link_capacity_upper);
     probe_controller_->SetNetworkStateEstimate(*estimate_);
   }
 }

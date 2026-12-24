@@ -683,6 +683,10 @@ int32_t LibaomAv1Encoder::Release() {
   }
   speed_controllers_.clear();
   fixed_speeds_.clear();
+  svc_controller_.reset();
+  svc_params_.reset();
+  scaling_factors_num_.clear();
+  scaling_factors_den_.clear();
   configured_bitrates_ = VideoBitrateAllocation();
   tl0_only_for_keep_alive_ = false;
   last_keep_alive_rtp_timestamp_.reset();

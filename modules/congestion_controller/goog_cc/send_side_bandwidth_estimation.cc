@@ -19,6 +19,7 @@
 #include <string>
 #include <utility>
 
+#include "api/environment/environment.h"
 #include "api/field_trials_view.h"
 #include "api/rtc_event_log/rtc_event_log.h"
 #include "api/transport/bandwidth_usage.h"
@@ -175,7 +176,7 @@ SendSideBandwidthEstimation::SendSideBandwidthEstimation(
       bitrate_at_2_seconds_(DataRate::Zero()),
       uma_update_state_(kNoUpdate),
       uma_rtt_state_(kNoUpdate),
-      rampup_uma_stats_updated_(kNumUmaRampupMetrics, false),
+      rampup_uma_stats_updated_{},
       event_log_(event_log),
       last_rtc_event_log_(Timestamp::MinusInfinity()),
       low_loss_threshold_(kDefaultLowLossThreshold),
@@ -575,9 +576,11 @@ void SendSideBandwidthEstimation::MaybeLogLossBasedEvent(Timestamp at_time) {
   if (current_target_ != last_logged_target_ ||
       last_fraction_loss_ != last_logged_fraction_loss_ ||
       at_time - last_rtc_event_log_ > kRtcEventLogPeriod) {
-    event_log_->Log(std::make_unique<RtcEventBweUpdateLossBased>(
-        current_target_.bps(), last_fraction_loss_,
-        expected_packets_since_last_loss_update_));
+    if (event_log_ != &webrtc_create_environment_internal::DefaultEventLog()) {
+      event_log_->Log(std::make_unique<RtcEventBweUpdateLossBased>(
+          current_target_.bps(), last_fraction_loss_,
+          expected_packets_since_last_loss_update_));
+    }
     last_logged_fraction_loss_ = last_fraction_loss_;
     last_logged_target_ = current_target_;
     last_rtc_event_log_ = at_time;

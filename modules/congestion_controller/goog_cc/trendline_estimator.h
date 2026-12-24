@@ -13,8 +13,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include <deque>
 #include <memory>
+#include <vector>
 
 #include "api/field_trials_view.h"
 #include "api/network_state_predictor.h"
@@ -76,15 +76,16 @@ class TrendlineEstimator : public DelayIncreaseDetectorInterface {
   BandwidthUsage State() const override;
 
   struct PacketTiming {
+    PacketTiming() = default;
     PacketTiming(double arrival_time_ms,
                  double smoothed_delay_ms,
                  double raw_delay_ms)
         : arrival_time_ms(arrival_time_ms),
           smoothed_delay_ms(smoothed_delay_ms),
           raw_delay_ms(raw_delay_ms) {}
-    double arrival_time_ms;
-    double smoothed_delay_ms;
-    double raw_delay_ms;
+    double arrival_time_ms = 0.0;
+    double smoothed_delay_ms = 0.0;
+    double raw_delay_ms = 0.0;
   };
 
  private:
@@ -104,8 +105,10 @@ class TrendlineEstimator : public DelayIncreaseDetectorInterface {
   // Exponential backoff filtering.
   double accumulated_delay_;
   double smoothed_delay_;
-  // Linear least squares regression.
-  std::deque<PacketTiming> delay_hist_;
+  // Linear least squares regression (fixed-capacity ring buffer).
+  std::vector<PacketTiming> delay_hist_;
+  size_t delay_hist_head_ = 0;
+  size_t delay_hist_size_ = 0;
 
   const double k_up_;
   const double k_down_;

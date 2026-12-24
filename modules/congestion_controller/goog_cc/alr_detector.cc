@@ -82,8 +82,7 @@ void AlrDetector::OnBytesSent(DataSize bytes_sent, Timestamp send_time) {
     alr_started_time_ = std::nullopt;
   }
   if (state_changed) {
-    env_.event_log().Log(
-        std::make_unique<RtcEventAlrState>(alr_started_time_.has_value()));
+    LogRtcEvent<RtcEventAlrState>(env_, alr_started_time_.has_value());
   }
 }
 

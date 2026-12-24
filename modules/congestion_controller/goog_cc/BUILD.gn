@@ -106,6 +106,7 @@ rtc_library("estimators") {
   deps = [
     "../../../api:field_trials_view",
     "../../../api:network_state_predictor_api",
+    "../../../api/environment",
     "../../../api/rtc_event_log",
     "../../../api/transport:bandwidth_usage",
     "../../../api/transport:network_control",
@@ -118,6 +119,7 @@ rtc_library("estimators") {
     "../../../rtc_base:logging",
     "../../../rtc_base:safe_minmax",
     "../../../rtc_base/experiments:field_trial_parser",
+    "//third_party/abseil-cpp/absl/container:inlined_vector",
   ]
 }
 
@@ -137,6 +139,8 @@ rtc_library("loss_based_bwe_v2") {
     "../../../rtc_base/experiments:field_trial_parser",
     "../../remote_bitrate_estimator",
     "//third_party/abseil-cpp/absl/algorithm:container",
+    "//third_party/abseil-cpp/absl/container:flat_hash_map",
+    "//third_party/abseil-cpp/absl/container:inlined_vector",
   ]
 }
 
@@ -148,6 +152,7 @@ rtc_library("send_side_bwe") {
   deps = [
     ":loss_based_bwe_v2",
     "../../../api:field_trials_view",
+    "../../../api/environment",
     "../../../api/rtc_event_log",
     "../../../api/transport:bandwidth_usage",
     "../../../api/transport:network_control",
@@ -177,6 +182,7 @@ rtc_library("delay_based_bwe") {
     ":link_capacity_estimator",
     "../../../api:field_trials_view",
     "../../../api:network_state_predictor_api",
+    "../../../api/environment",
     "../../../api/rtc_event_log",
     "../../../api/transport:bandwidth_usage",
     "../../../api/transport:network_control",
@@ -202,6 +208,7 @@ rtc_library("probe_controller") {
 
   deps = [
     "../../../api:field_trials_view",
+    "../../../api/environment",
     "../../../api/rtc_event_log",
     "../../../api/transport:network_control",
     "../../../api/units:data_rate",
@@ -213,6 +220,7 @@ rtc_library("probe_controller") {
     "../../../rtc_base:logging",
     "../../../rtc_base/experiments:field_trial_parser",
     "../../../system_wrappers:metrics",
+    "//third_party/abseil-cpp/absl/container:inlined_vector",
     "//third_party/abseil-cpp/absl/strings",
   ]
 }

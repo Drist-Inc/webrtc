@@ -14,9 +14,10 @@
 #include <cstdint>
 #include <optional>
 #include <span>
-#include <unordered_map>
 #include <vector>
 
+#include "absl/container/flat_hash_map.h"
+#include "absl/container/inlined_vector.h"
 #include "api/field_trials_view.h"
 #include "api/transport/network_types.h"
 #include "api/units/data_rate.h"
@@ -146,9 +147,76 @@ class LossBasedBweV2 {
     int id = -1;
   };
 
+  struct LostPacketMap {
+    static constexpr size_t kInlineCap = 16;
+
+    bool empty() const { return small.empty() && large.empty(); }
+    size_t size() const { return large.empty() ? small.size() : large.size(); }
+
+    void clear() {
+      small.clear();
+      if (!large.empty()) {
+        large.clear();
+      }
+    }
+
+    void emplace(int64_t seq, DataSize sz) {
+      if (!large.empty()) {
+        large.emplace(seq, sz);
+        return;
+      }
+      for (const auto& kv : small) {
+        if (kv.first == seq) {
+          return;
+        }
+      }
+      if (small.size() < kInlineCap) {
+        small.emplace_back(seq, sz);
+        return;
+      }
+      large.reserve(kInlineCap * 2);
+      for (const auto& kv : small) {
+        large.emplace(kv.first, kv.second);
+      }
+      small.clear();
+      large.emplace(seq, sz);
+    }
+
+    void erase(int64_t seq) {
+      if (!large.empty()) {
+        large.erase(seq);
+        return;
+      }
+      for (size_t i = 0; i < small.size(); ++i) {
+        if (small[i].first == seq) {
+          small[i] = small.back();
+          small.pop_back();
+          return;
+        }
+      }
+    }
+
+    DataSize TotalSize() const {
+      DataSize total = DataSize::Zero();
+      if (!large.empty()) {
+        for (const auto& [key, packet_size] : large) {
+          total += packet_size;
+        }
+      } else {
+        for (const auto& [key, packet_size] : small) {
+          total += packet_size;
+        }
+      }
+      return total;
+    }
+
+    absl::InlinedVector<std::pair<int64_t, DataSize>, kInlineCap> small;
+    absl::flat_hash_map<int64_t, DataSize> large;
+  };
+
   struct PartialObservation {
     int num_packets = 0;
-    std::unordered_map<int64_t, DataSize> lost_packets;
+    LostPacketMap lost_packets;
     DataSize size = DataSize::Zero();
   };
 
@@ -174,7 +242,7 @@ class LossBasedBweV2 {
   // observations but skips the observation with min and max loss ratio in order
   // to filter out loss spikes.
   double CalculateAverageReportedByteLossRatio() const;
-  std::vector<ChannelParameters> GetCandidates(bool in_alr) const;
+  absl::InlinedVector<ChannelParameters, 8> GetCandidates(bool in_alr) const;
   DataRate GetCandidateBandwidthUpperBound() const;
   Derivatives GetDerivatives(const ChannelParameters& channel_parameters) const;
   double GetFeasibleInherentLoss(

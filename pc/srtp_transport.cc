@@ -51,8 +51,7 @@ bool SrtpTransport::SendRtpPacket(CopyOnWriteBuffer* packet,
     return false;
   }
   TRACE_EVENT0("webrtc", "SRTP Encode");
-  bool res = ProtectRtp(*packet);
-  if (!res) {
+  if (!send_session_->ProtectRtp(*packet)) {
     uint16_t seq_num = ParseRtpSequenceNumber(*packet);
     uint32_t ssrc = ParseRtpSsrc(*packet);
     RTC_LOG(LS_ERROR) << "Failed to protect RTP packet: size=" << packet->size()
@@ -94,7 +93,7 @@ void SrtpTransport::OnRtpPacketReceived(const ReceivedIpPacket& packet) {
   }
 
   CopyOnWriteBuffer payload(packet.payload());
-  if (!UnprotectRtp(payload)) {
+  if (!recv_session_->UnprotectRtp(payload)) {
     // Limit the error logging to avoid excessive logs when there are lots of
     // bad packets.
     const int kFailureLogThrottleCount = 100;

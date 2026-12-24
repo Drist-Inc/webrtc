@@ -11,12 +11,13 @@
 #ifndef MODULES_CONGESTION_CONTROLLER_GOOG_CC_ROBUST_THROUGHPUT_ESTIMATOR_H_
 #define MODULES_CONGESTION_CONTROLLER_GOOG_CC_ROBUST_THROUGHPUT_ESTIMATOR_H_
 
-#include <deque>
+#include <cstddef>
 #include <optional>
 #include <vector>
 
 #include "api/transport/network_types.h"
 #include "api/units/data_rate.h"
+#include "api/units/data_size.h"
 #include "api/units/timestamp.h"
 #include "modules/congestion_controller/goog_cc/acknowledged_bitrate_estimator_interface.h"
 
@@ -38,10 +39,28 @@ class RobustThroughputEstimator : public AcknowledgedBitrateEstimatorInterface {
   void SetAlrEndedTime(Timestamp /*alr_ended_time*/) override {}
 
  private:
-  bool FirstPacketOutsideWindow();
+  struct WindowPacket {
+    Timestamp receive_time = Timestamp::MinusInfinity();
+    Timestamp send_time = Timestamp::MinusInfinity();
+    DataSize total_size = DataSize::Zero();
+  };
+
+  bool FirstPacketOutsideWindow() const;
+  void PushBack(const WindowPacket& packet);
+  void PopFront();
+  void ClearWindow();
+  const WindowPacket& WindowAt(size_t idx) const {
+    return window_[(window_head_ + idx) & window_mask_];
+  }
+  WindowPacket& WindowAt(size_t idx) {
+    return window_[(window_head_ + idx) & window_mask_];
+  }
 
   const RobustThroughputEstimatorSettings settings_;
-  std::deque<PacketResult> window_;
+  std::vector<WindowPacket> window_;
+  size_t window_head_ = 0;
+  size_t window_size_ = 0;
+  size_t window_mask_ = 0;
   Timestamp latest_discarded_send_time_ = Timestamp::MinusInfinity();
 };
 

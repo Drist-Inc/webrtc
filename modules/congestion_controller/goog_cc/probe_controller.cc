@@ -18,6 +18,8 @@
 #include <span>
 #include <vector>
 
+#include "absl/container/inlined_vector.h"
+#include "api/environment/environment.h"
 #include "api/field_trials_view.h"
 #include "api/rtc_event_log/rtc_event_log.h"
 #include "api/transport/network_types.h"
@@ -70,7 +72,8 @@ constexpr char kBweRapidRecoveryExperiment[] =
 void MaybeLogProbeClusterCreated(RtcEventLog* event_log,
                                  const ProbeClusterConfig& probe) {
   RTC_DCHECK(event_log);
-  if (!event_log) {
+  if (!event_log ||
+      event_log == &webrtc_create_environment_internal::DefaultEventLog()) {
     return;
   }
 
@@ -244,7 +247,7 @@ std::vector<ProbeClusterConfig> ProbeController::OnMaxTotalAllocatedBitrate(
       first_probe_rate = current_bwe_limit;
     }
 
-    std::vector<DataRate> probes = {first_probe_rate};
+    absl::InlinedVector<DataRate, 2> probes = {first_probe_rate};
     if (!limited_by_current_bwe && config_.second_allocation_probe_scale) {
       DataRate second_probe_rate =
           max_total_allocated_bitrate *
@@ -305,8 +308,8 @@ std::vector<ProbeClusterConfig> ProbeController::InitiateExponentialProbing(
 
   // When probing at 1.8 Mbps ( 6x 300), this represents a threshold of
   // 1.2 Mbps to continue probing.
-  std::vector<DataRate> probes = {config_.first_exponential_probe_scale *
-                                  start_bitrate_};
+  absl::InlinedVector<DataRate, 2> probes = {
+      config_.first_exponential_probe_scale * start_bitrate_};
   if (config_.second_exponential_probe_scale &&
       config_.second_exponential_probe_scale.GetOptional().value() > 0) {
     probes.push_back(config_.second_exponential_probe_scale.Value() *

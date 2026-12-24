@@ -15,7 +15,8 @@
 
 #include <stdint.h>
 
-#include <deque>
+#include <array>
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -145,7 +146,46 @@ class SendSideBandwidthEstimation {
   const FieldTrialsView* key_value_config_;
   RttBasedBackoff rtt_backoff_;
 
-  std::deque<std::pair<Timestamp, DataRate> > min_bitrate_history_;
+  struct BitrateHistoryRing {
+    void clear() {
+      head = 0;
+      count = 0;
+    }
+    bool empty() const { return count == 0; }
+    const std::pair<Timestamp, DataRate>& front() const {
+      return data[head];
+    }
+    const std::pair<Timestamp, DataRate>& back() const {
+      return data[(head + count - 1) & mask];
+    }
+    void pop_front() {
+      head = (head + 1) & mask;
+      --count;
+    }
+    void pop_back() { --count; }
+    void push_back(std::pair<Timestamp, DataRate> v) {
+      if (count == data.size()) {
+        size_t new_cap = data.empty() ? 16 : data.size() * 2;
+        std::vector<std::pair<Timestamp, DataRate>> next(
+            new_cap, std::make_pair(Timestamp::MinusInfinity(), DataRate::Zero()));
+        for (size_t i = 0; i < count; ++i) {
+          next[i] = data[(head + i) & mask];
+        }
+        data = std::move(next);
+        head = 0;
+        mask = new_cap - 1;
+      }
+      data[(head + count) & mask] = v;
+      ++count;
+    }
+
+    std::vector<std::pair<Timestamp, DataRate>> data;
+    size_t head = 0;
+    size_t count = 0;
+    size_t mask = 0;
+  };
+
+  BitrateHistoryRing min_bitrate_history_;
 
   // incoming filters
   int lost_packets_since_last_loss_update_;
@@ -176,7 +216,7 @@ class SendSideBandwidthEstimation {
   DataRate bitrate_at_2_seconds_;
   UmaState uma_update_state_;
   UmaState uma_rtt_state_;
-  std::vector<bool> rampup_uma_stats_updated_;
+  std::array<bool, 3> rampup_uma_stats_updated_{};
   RtcEventLog* const event_log_;
   Timestamp last_rtc_event_log_;
   float low_loss_threshold_;

@@ -79,6 +79,21 @@ RTCError VerifyExtensionIds(const RtpHeaderExtensions& extensions) {
   return RTCError::OK();
 }
 
+// Immutable template with a minimal 12-byte backing buffer. Copying it in
+// DemuxPacket avoids allocating and immediately discarding a 1500-byte
+// CopyOnWriteBuffer on every received RTP packet before Parse(std::move(...)).
+// Keeping a valid 12-byte backing buffer ensures RtpPacket::Clear() remains
+// safe if Parse() fails on a malformed packet.
+const RtpPacketReceived& TemplateRtpPacket() {
+  static const RtpPacketReceived* const kTemplate = [] {
+    auto* packet = new RtpPacketReceived();
+    static constexpr uint8_t kMinValidRtp[12] = {0x80};
+    packet->Parse(CopyOnWriteBuffer(std::span<const uint8_t>(kMinValidRtp)));
+    return packet;
+  }();
+  return *kTemplate;
+}
+
 }  // namespace
 
 void RtpTransport::SetRtcpMuxEnabled(bool enable) {
@@ -214,7 +229,7 @@ bool RtpTransport::SendRtpPacket(CopyOnWriteBuffer* packet,
 bool RtpTransport::SendRtcpPacket(CopyOnWriteBuffer* packet,
                                   const AsyncSocketPacketOptions& options,
                                   int flags) {
-  if (received_rtp_with_ecn_) {
+  if (received_rtp_with_ecn_ && !options.ect_1) {
     AsyncSocketPacketOptions options_with_send_as_ect1 = options;
     options_with_send_as_ect1.ect_1 = true;
     return SendPacket(true, packet, options_with_send_as_ect1, flags);
@@ -369,7 +384,9 @@ flat_set<uint32_t> RtpTransport::GetSsrcsForSink(RtpPacketSinkInterface* sink) {
 void RtpTransport::DemuxPacket(CopyOnWriteBuffer packet,
                                Timestamp arrival_time,
                                EcnMarking ecn) {
-  RtpPacketReceived parsed_packet(&header_extension_map_);
+  RTC_DCHECK_RUN_ON(&network_thread_checker_);
+  RtpPacketReceived parsed_packet(TemplateRtpPacket());
+  parsed_packet.IdentifyExtensions(header_extension_map_);
   parsed_packet.set_arrival_time(arrival_time);
   parsed_packet.set_ecn(ecn);
   received_rtp_with_ecn_ = (ecn == EcnMarking::kEct1 || ecn == EcnMarking::kCe);
@@ -420,7 +437,7 @@ void RtpTransport::OnRtpPacketReceived(
     const ReceivedIpPacket& received_packet) {
   CopyOnWriteBuffer payload(received_packet.payload());
   DemuxPacket(
-      payload,
+      std::move(payload),
       received_packet.arrival_time().value_or(Timestamp::MinusInfinity()),
       received_packet.ecn());
 }

@@ -11,9 +11,10 @@
 #ifndef MODULES_CONGESTION_CONTROLLER_GOOG_CC_PROBE_BITRATE_ESTIMATOR_H_
 #define MODULES_CONGESTION_CONTROLLER_GOOG_CC_PROBE_BITRATE_ESTIMATOR_H_
 
-#include <map>
 #include <optional>
+#include <utility>
 
+#include "absl/container/inlined_vector.h"
 #include "api/transport/network_types.h"
 #include "api/units/data_rate.h"
 #include "api/units/data_size.h"
@@ -49,7 +50,7 @@ class ProbeBitrateEstimator {
   // Erases old cluster data that was seen before `timestamp`.
   void EraseOldClusters(Timestamp timestamp);
 
-  std::map<int, AggregatedCluster> clusters_;
+  absl::InlinedVector<std::pair<int, AggregatedCluster>, 4> clusters_;
   RtcEventLog* const event_log_;
   std::optional<DataRate> estimated_data_rate_;
 };

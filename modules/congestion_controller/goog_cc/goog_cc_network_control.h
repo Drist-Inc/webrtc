@@ -13,6 +13,7 @@
 
 #include <stdint.h>
 
+#include <array>
 #include <deque>
 #include <memory>
 #include <optional>
@@ -124,7 +125,13 @@ class GoogCcNetworkController : public NetworkControllerInterface {
 
   std::optional<NetworkStateEstimate> estimate_;
 
-  std::deque<int64_t> feedback_max_rtts_;
+  static constexpr size_t kMaxFeedbackRttWindow = 32;
+  std::array<int64_t, kMaxFeedbackRttWindow> feedback_max_rtts_{};
+  size_t feedback_max_rtts_head_ = 0;
+  size_t feedback_max_rtts_count_ = 0;
+
+  // Reusable buffer for received PacketResults sorted by receive time.
+  std::vector<PacketResult> sorted_feedbacks_;
 
   DataRate last_loss_based_target_rate_;
   DataRate last_pushback_target_rate_;

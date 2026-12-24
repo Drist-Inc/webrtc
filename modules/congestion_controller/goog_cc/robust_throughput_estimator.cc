@@ -36,20 +36,45 @@ RobustThroughputEstimator::RobustThroughputEstimator(
 
 RobustThroughputEstimator::~RobustThroughputEstimator() {}
 
-bool RobustThroughputEstimator::FirstPacketOutsideWindow() {
-  if (window_.empty())
+bool RobustThroughputEstimator::FirstPacketOutsideWindow() const {
+  if (window_size_ == 0)
     return false;
-  if (window_.size() > settings_.max_window_packets)
+  if (window_size_ > settings_.max_window_packets)
     return true;
   TimeDelta current_window_duration =
-      window_.back().receive_time - window_.front().receive_time;
+      WindowAt(window_size_ - 1).receive_time - WindowAt(0).receive_time;
   if (current_window_duration > settings_.max_window_duration)
     return true;
-  if (window_.size() > settings_.window_packets &&
+  if (window_size_ > settings_.window_packets &&
       current_window_duration > settings_.min_window_duration) {
     return true;
   }
   return false;
+}
+
+void RobustThroughputEstimator::PushBack(const WindowPacket& packet) {
+  if (window_size_ == window_.size()) {
+    size_t new_cap = window_.empty() ? 64 : window_.size() * 2;
+    std::vector<WindowPacket> next(new_cap);
+    for (size_t i = 0; i < window_size_; ++i) {
+      next[i] = WindowAt(i);
+    }
+    window_ = std::move(next);
+    window_head_ = 0;
+    window_mask_ = new_cap - 1;
+  }
+  window_[(window_head_ + window_size_) & window_mask_] = packet;
+  ++window_size_;
+}
+
+void RobustThroughputEstimator::PopFront() {
+  window_head_ = (window_head_ + 1) & window_mask_;
+  --window_size_;
+}
+
+void RobustThroughputEstimator::ClearWindow() {
+  window_head_ = 0;
+  window_size_ = 0;
 }
 
 void RobustThroughputEstimator::IncomingPacketFeedbackVector(
@@ -68,93 +93,97 @@ void RobustThroughputEstimator::IncomingPacketFeedbackVector(
       continue;
     }
 
-    // Insert the new packet.
-    window_.push_back(packet);
-    window_.back().sent_packet.prior_unacked_data =
-        window_.back().sent_packet.prior_unacked_data *
-        settings_.unacked_weight;
+    // Insert the new packet (preserve exact prior_unacked_data rounding).
+    DataSize weighted_unacked =
+        packet.sent_packet.prior_unacked_data * settings_.unacked_weight;
+    PushBack({.receive_time = packet.receive_time,
+              .send_time = packet.sent_packet.send_time,
+              .total_size = packet.sent_packet.size + weighted_unacked});
     // In most cases, receive timestamps should already be in order, but in the
     // rare case where feedback packets have been reordered, we do some swaps to
     // ensure that the window is sorted.
-    for (size_t i = window_.size() - 1;
-         i > 0 && window_[i].receive_time < window_[i - 1].receive_time; i--) {
-      std::swap(window_[i], window_[i - 1]);
+    for (size_t i = window_size_ - 1;
+         i > 0 && WindowAt(i).receive_time < WindowAt(i - 1).receive_time;
+         i--) {
+      std::swap(WindowAt(i), WindowAt(i - 1));
     }
     constexpr TimeDelta kMaxReorderingTime = TimeDelta::Seconds(1);
     const TimeDelta receive_delta =
-        (window_.back().receive_time - packet.receive_time);
+        (WindowAt(window_size_ - 1).receive_time - packet.receive_time);
     if (receive_delta > kMaxReorderingTime) {
       RTC_LOG(LS_WARNING)
           << "Severe packet re-ordering or timestamps offset changed: "
           << receive_delta;
-      window_.clear();
+      ClearWindow();
       latest_discarded_send_time_ = Timestamp::MinusInfinity();
     }
   }
 
   // Remove old packets.
   while (FirstPacketOutsideWindow()) {
-    latest_discarded_send_time_ = std::max(
-        latest_discarded_send_time_, window_.front().sent_packet.send_time);
-    window_.pop_front();
+    latest_discarded_send_time_ =
+        std::max(latest_discarded_send_time_, WindowAt(0).send_time);
+    PopFront();
   }
 }
 
 std::optional<DataRate> RobustThroughputEstimator::bitrate() const {
-  if (window_.empty() || window_.size() < settings_.required_packets)
+  if (window_size_ == 0 || window_size_ < settings_.required_packets)
     return std::nullopt;
+
+  // `window_` is maintained sorted in non-decreasing `receive_time` order.
+  const WindowPacket& first_pkt = WindowAt(0);
+  const Timestamp first_recv_time = first_pkt.receive_time;
+  const DataSize first_recv_size = first_pkt.total_size;
+  const Timestamp last_recv_time = WindowAt(window_size_ - 1).receive_time;
 
   TimeDelta largest_recv_gap(TimeDelta::Zero());
   TimeDelta second_largest_recv_gap(TimeDelta::Zero());
-  for (size_t i = 1; i < window_.size(); i++) {
-    // Find receive time gaps.
-    TimeDelta gap = window_[i].receive_time - window_[i - 1].receive_time;
-    if (gap > largest_recv_gap) {
-      second_largest_recv_gap = largest_recv_gap;
-      largest_recv_gap = gap;
-    } else if (gap > second_largest_recv_gap) {
-      second_largest_recv_gap = gap;
-    }
-  }
-
   Timestamp first_send_time = Timestamp::PlusInfinity();
   Timestamp last_send_time = Timestamp::MinusInfinity();
-  Timestamp first_recv_time = Timestamp::PlusInfinity();
-  Timestamp last_recv_time = Timestamp::MinusInfinity();
   DataSize recv_size = DataSize::Bytes(0);
   DataSize send_size = DataSize::Bytes(0);
-  DataSize first_recv_size = DataSize::Bytes(0);
   DataSize last_send_size = DataSize::Bytes(0);
   size_t num_sent_packets_in_window = 0;
-  for (const auto& packet : window_) {
-    if (packet.receive_time < first_recv_time) {
-      first_recv_time = packet.receive_time;
-      first_recv_size =
-          packet.sent_packet.size + packet.sent_packet.prior_unacked_data;
-    }
-    last_recv_time = std::max(last_recv_time, packet.receive_time);
-    recv_size += packet.sent_packet.size;
-    recv_size += packet.sent_packet.prior_unacked_data;
 
-    if (packet.sent_packet.send_time < latest_discarded_send_time_) {
-      // If we have dropped packets from the window that were sent after
-      // this packet, then this packet was reordered. Ignore it from
-      // the send rate computation (since the send time may be very far
-      // in the past, leading to underestimation of the send rate.)
-      // However, ignoring packets creates a risk that we end up without
-      // any packets left to compute a send rate.
-      continue;
-    }
-    if (packet.sent_packet.send_time > last_send_time) {
-      last_send_time = packet.sent_packet.send_time;
-      last_send_size =
-          packet.sent_packet.size + packet.sent_packet.prior_unacked_data;
-    }
-    first_send_time = std::min(first_send_time, packet.sent_packet.send_time);
+  Timestamp prev_recv_time = first_recv_time;
+  const Timestamp discarded = latest_discarded_send_time_;
 
-    send_size += packet.sent_packet.size;
-    send_size += packet.sent_packet.prior_unacked_data;
-    ++num_sent_packets_in_window;
+  auto process_slice = [&](size_t start, size_t count) {
+    for (size_t i = start; i < start + count; ++i) {
+      const WindowPacket& packet = window_[i];
+      TimeDelta gap = packet.receive_time - prev_recv_time;
+      if (gap > largest_recv_gap) {
+        second_largest_recv_gap = largest_recv_gap;
+        largest_recv_gap = gap;
+      } else if (gap > second_largest_recv_gap) {
+        second_largest_recv_gap = gap;
+      }
+      prev_recv_time = packet.receive_time;
+
+      recv_size += packet.total_size;
+
+      if (packet.send_time < discarded) {
+        continue;
+      }
+      if (packet.send_time > last_send_time) {
+        last_send_time = packet.send_time;
+        last_send_size = packet.total_size;
+      }
+      if (packet.send_time < first_send_time) {
+        first_send_time = packet.send_time;
+      }
+      send_size += packet.total_size;
+      ++num_sent_packets_in_window;
+    }
+  };
+
+  const size_t cap = window_.size();
+  const size_t first_part = std::min(window_size_, cap - window_head_);
+  const size_t second_part = window_size_ - first_part;
+  process_slice(window_head_, first_part);
+  if (second_part > 0) {
+    process_slice(0, second_part);
   }
 
   // Suppose a packet of size S is sent every T milliseconds.

@@ -15,11 +15,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <deque>
 #include <memory>
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "api/field_trials_view.h"
 #include "api/network_state_predictor.h"
@@ -56,25 +56,42 @@ size_t ReadTrendlineFilterWindowSize(const FieldTrialsView& key_value_config) {
 }
 
 std::optional<double> LinearFitSlope(
-    const std::deque<TrendlineEstimator::PacketTiming>& packets) {
-  RTC_DCHECK(packets.size() >= 2);
-  // Compute the "center of mass".
+    const std::vector<TrendlineEstimator::PacketTiming>& ring,
+    size_t head,
+    size_t size) {
+  RTC_DCHECK(size >= 2);
+  const size_t cap = ring.size();
+  const size_t first_part = std::min(size, cap - head);
+  const size_t second_part = size - first_part;
+  // Compute the "center of mass" in exact oldest-to-newest order.
   double sum_x = 0;
   double sum_y = 0;
-  for (const auto& packet : packets) {
+  for (size_t i = 0; i < first_part; ++i) {
+    const auto& packet = ring[head + i];
     sum_x += packet.arrival_time_ms;
     sum_y += packet.smoothed_delay_ms;
   }
-  double x_avg = sum_x / packets.size();
-  double y_avg = sum_y / packets.size();
+  for (size_t i = 0; i < second_part; ++i) {
+    const auto& packet = ring[i];
+    sum_x += packet.arrival_time_ms;
+    sum_y += packet.smoothed_delay_ms;
+  }
+  double x_avg = sum_x / size;
+  double y_avg = sum_y / size;
   // Compute the slope k = \sum (x_i-x_avg)(y_i-y_avg) / \sum (x_i-x_avg)^2
   double numerator = 0;
   double denominator = 0;
-  for (const auto& packet : packets) {
-    double x = packet.arrival_time_ms;
-    double y = packet.smoothed_delay_ms;
-    numerator += (x - x_avg) * (y - y_avg);
-    denominator += (x - x_avg) * (x - x_avg);
+  for (size_t i = 0; i < first_part; ++i) {
+    const auto& packet = ring[head + i];
+    double dx = packet.arrival_time_ms - x_avg;
+    numerator += dx * (packet.smoothed_delay_ms - y_avg);
+    denominator += dx * dx;
+  }
+  for (size_t i = 0; i < second_part; ++i) {
+    const auto& packet = ring[i];
+    double dx = packet.arrival_time_ms - x_avg;
+    numerator += dx * (packet.smoothed_delay_ms - y_avg);
+    denominator += dx * dx;
   }
   if (denominator == 0)
     return std::nullopt;
@@ -82,24 +99,33 @@ std::optional<double> LinearFitSlope(
 }
 
 std::optional<double> ComputeSlopeCap(
-    const std::deque<TrendlineEstimator::PacketTiming>& packets,
+    const std::vector<TrendlineEstimator::PacketTiming>& ring,
+    size_t head,
+    size_t size,
     const TrendlineEstimatorSettings& settings) {
   RTC_DCHECK(1 <= settings.beginning_packets &&
-             settings.beginning_packets < packets.size());
-  RTC_DCHECK(1 <= settings.end_packets &&
-             settings.end_packets < packets.size());
-  RTC_DCHECK(settings.beginning_packets + settings.end_packets <=
-             packets.size());
-  TrendlineEstimator::PacketTiming early = packets[0];
+             settings.beginning_packets < size);
+  RTC_DCHECK(1 <= settings.end_packets && settings.end_packets < size);
+  RTC_DCHECK(settings.beginning_packets + settings.end_packets <= size);
+  const size_t cap = ring.size();
+  auto at = [&](size_t idx) -> const TrendlineEstimator::PacketTiming& {
+    size_t pos = head + idx;
+    if (pos >= cap)
+      pos -= cap;
+    return ring[pos];
+  };
+  TrendlineEstimator::PacketTiming early = at(0);
   for (size_t i = 1; i < settings.beginning_packets; ++i) {
-    if (packets[i].raw_delay_ms < early.raw_delay_ms)
-      early = packets[i];
+    const auto& p = at(i);
+    if (p.raw_delay_ms < early.raw_delay_ms)
+      early = p;
   }
-  size_t late_start = packets.size() - settings.end_packets;
-  TrendlineEstimator::PacketTiming late = packets[late_start];
-  for (size_t i = late_start + 1; i < packets.size(); ++i) {
-    if (packets[i].raw_delay_ms < late.raw_delay_ms)
-      late = packets[i];
+  size_t late_start = size - settings.end_packets;
+  TrendlineEstimator::PacketTiming late = at(late_start);
+  for (size_t i = late_start + 1; i < size; ++i) {
+    const auto& p = at(i);
+    if (p.raw_delay_ms < late.raw_delay_ms)
+      late = p;
   }
   if (late.arrival_time_ms - early.arrival_time_ms < 1) {
     return std::nullopt;
@@ -207,36 +233,57 @@ void TrendlineEstimator::UpdateTrendline(double recv_delta_ms,
   smoothed_delay_ = smoothing_coef_ * smoothed_delay_ +
                     (1 - smoothing_coef_) * accumulated_delay_;
 
-  // Maintain packet window
-  delay_hist_.emplace_back(
+  // Maintain packet window in fixed-capacity ring buffer (size window_size + 1
+  // so insertion-sort before popping oldest matches std::deque behavior).
+  const size_t cap = settings_.window_size + 1;
+  if (delay_hist_.empty()) {
+    delay_hist_.resize(cap);
+  }
+  size_t back_pos = delay_hist_head_ + delay_hist_size_;
+  if (back_pos >= cap)
+    back_pos -= cap;
+  delay_hist_[back_pos] = PacketTiming(
       static_cast<double>(arrival_time_ms - first_arrival_time_ms_),
       smoothed_delay_, accumulated_delay_);
+  ++delay_hist_size_;
   if (settings_.enable_sort) {
-    for (size_t i = delay_hist_.size() - 1;
-         i > 0 &&
-         delay_hist_[i].arrival_time_ms < delay_hist_[i - 1].arrival_time_ms;
+    auto at_mut = [&](size_t idx) -> PacketTiming& {
+      size_t pos = delay_hist_head_ + idx;
+      if (pos >= cap)
+        pos -= cap;
+      return delay_hist_[pos];
+    };
+    for (size_t i = delay_hist_size_ - 1;
+         i > 0 && at_mut(i).arrival_time_ms < at_mut(i - 1).arrival_time_ms;
          --i) {
-      std::swap(delay_hist_[i], delay_hist_[i - 1]);
+      std::swap(at_mut(i), at_mut(i - 1));
     }
   }
-  if (delay_hist_.size() > settings_.window_size)
-    delay_hist_.pop_front();
+  if (delay_hist_size_ > settings_.window_size) {
+    ++delay_hist_head_;
+    if (delay_hist_head_ == cap)
+      delay_hist_head_ = 0;
+    --delay_hist_size_;
+  }
 
   // Simple linear regression.
   double trend = prev_trend_;
-  if (delay_hist_.size() == settings_.window_size) {
+  if (delay_hist_size_ == settings_.window_size) {
     // Update trend_ if it is possible to fit a line to the data. The delay
     // trend can be seen as an estimate of (send_rate - capacity)/capacity.
     // 0 < trend < 1   ->  the delay increases, queues are filling up
     //   trend == 0    ->  the delay does not change
     //   trend < 0     ->  the delay decreases, queues are being emptied
-    trend = LinearFitSlope(delay_hist_).value_or(trend);
+    trend = LinearFitSlope(delay_hist_, delay_hist_head_, delay_hist_size_)
+                .value_or(trend);
     if (settings_.enable_cap) {
-      std::optional<double> cap = ComputeSlopeCap(delay_hist_, settings_);
+      std::optional<double> cap_slope =
+          ComputeSlopeCap(delay_hist_, delay_hist_head_, delay_hist_size_,
+                          settings_);
       // We only use the cap to filter out overuse detections, not
       // to detect additional underuses.
-      if (trend >= 0 && cap.has_value() && trend > cap.value()) {
-        trend = cap.value();
+      if (trend >= 0 && cap_slope.has_value() && trend > cap_slope.value()) {
+        trend = cap_slope.value();
       }
     }
   }

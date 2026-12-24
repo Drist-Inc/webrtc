@@ -97,7 +97,6 @@ constexpr int kHighVp8QpThreshold = 95;
 constexpr int kScreenshareMinQp = 15;
 
 constexpr int kTokenPartitions = VP8_ONE_TOKENPARTITION;
-constexpr uint32_t kVp832ByteAlign = 32u;
 
 constexpr int kRtpTicksPerMs = kVideoPayloadTypeFrequency / 1000;
 
@@ -383,6 +382,11 @@ int LibvpxVp8Encoder::Release() {
     libvpx_->img_free(&*it);
   }
   raw_images_.clear();
+
+  for (auto& pool : scaled_buffer_pools_) {
+    pool.Release();
+  }
+  corruption_detection_settings_generator_.reset();
 
   frame_buffer_controller_.reset();
   inited_ = false;
@@ -770,12 +774,12 @@ int LibvpxVp8Encoder::InitEncode(const VideoCodec* inst,
 
     vpx_configs_[i].rc_dropframe_thresh = FrameDropThreshold(stream_idx);
 
-    // Setting alignment to 32 - as that ensures at least 16 for all
-    // planes (32 for Y, 16 for U,V). Libvpx sets the requested stride for
-    // the y plane, but only half of it to the u and v planes.
-    libvpx_->img_alloc(
+    // PrepareBuffers binds raw_images_[i] directly to the scaled buffer's
+    // planes, so wrap with nullptr instead of allocating an unused backing
+    // image via img_alloc.
+    libvpx_->img_wrap(
         &raw_images_[i], pixel_format, inst->simulcastStream[stream_idx].width,
-        inst->simulcastStream[stream_idx].height, kVp832ByteAlign);
+        inst->simulcastStream[stream_idx].height, 1, nullptr);
     SetStreamState(stream_bitrates[stream_idx] > 0, stream_idx);
     vpx_configs_[i].rc_target_bitrate = stream_bitrates[stream_idx];
     if (stream_bitrates[stream_idx] > 0) {
@@ -1135,25 +1139,29 @@ int LibvpxVp8Encoder::Encode(const VideoFrame& frame,
   // Because `raw_images_` are set to hold pointers to the prepared buffers, we
   // need to keep these buffers alive through reference counting until after
   // encoding is complete.
-  std::vector<scoped_refptr<VideoFrameBuffer>> prepared_buffers =
-      PrepareBuffers(frame.video_frame_buffer());
+  absl::InlinedVector<scoped_refptr<VideoFrameBuffer>, kMaxSimulcastStreams>
+      prepared_buffers = PrepareBuffers(frame.video_frame_buffer());
   if (prepared_buffers.empty()) {
     return WEBRTC_VIDEO_CODEC_ERROR;
   }
   struct CleanUpOnExit {
     explicit CleanUpOnExit(
-        vpx_image_t* raw_image,
-        std::vector<scoped_refptr<VideoFrameBuffer>> prepared_buffers)
-        : raw_image_(raw_image),
+        std::vector<vpx_image_t>* raw_images,
+        absl::InlinedVector<scoped_refptr<VideoFrameBuffer>,
+                            kMaxSimulcastStreams> prepared_buffers)
+        : raw_images_(raw_images),
           prepared_buffers_(std::move(prepared_buffers)) {}
     ~CleanUpOnExit() {
-      raw_image_->planes[VPX_PLANE_Y] = nullptr;
-      raw_image_->planes[VPX_PLANE_U] = nullptr;
-      raw_image_->planes[VPX_PLANE_V] = nullptr;
+      for (vpx_image_t& raw_image : *raw_images_) {
+        raw_image.planes[VPX_PLANE_Y] = nullptr;
+        raw_image.planes[VPX_PLANE_U] = nullptr;
+        raw_image.planes[VPX_PLANE_V] = nullptr;
+      }
     }
-    vpx_image_t* raw_image_;
-    std::vector<scoped_refptr<VideoFrameBuffer>> prepared_buffers_;
-  } clean_up_on_exit(&raw_images_[0], std::move(prepared_buffers));
+    std::vector<vpx_image_t>* raw_images_;
+    absl::InlinedVector<scoped_refptr<VideoFrameBuffer>, kMaxSimulcastStreams>
+        prepared_buffers_;
+  } clean_up_on_exit(&raw_images_, std::move(prepared_buffers));
 
   if (send_key_frame) {
     // Adapt the size of the key frame when in screenshare with 1 temporal
@@ -1485,17 +1493,13 @@ void LibvpxVp8Encoder::MaybeUpdatePixelFormat(vpx_img_fmt fmt) {
     auto d_w = img.d_w;
     auto d_h = img.d_h;
     libvpx_->img_free(&img);
-    // First image is wrapping the input frame, the rest are allocated.
-    if (i == 0) {
-      libvpx_->img_wrap(&img, fmt, d_w, d_h, 1, nullptr);
-    } else {
-      libvpx_->img_alloc(&img, fmt, d_w, d_h, kVp832ByteAlign);
-    }
+    // All images wrap prepared frame buffers populated in PrepareBuffers().
+    libvpx_->img_wrap(&img, fmt, d_w, d_h, 1, nullptr);
   }
 }
 
-std::vector<scoped_refptr<VideoFrameBuffer>> LibvpxVp8Encoder::PrepareBuffers(
-    scoped_refptr<VideoFrameBuffer> buffer) {
+absl::InlinedVector<scoped_refptr<VideoFrameBuffer>, kMaxSimulcastStreams>
+LibvpxVp8Encoder::PrepareBuffers(scoped_refptr<VideoFrameBuffer> buffer) {
   RTC_DCHECK_EQ(buffer->width(), raw_images_[0].d_w);
   RTC_DCHECK_EQ(buffer->height(), raw_images_[0].d_h);
   absl::InlinedVector<VideoFrameBuffer::Type, kMaxPreferredPixelFormats>
@@ -1554,7 +1558,8 @@ std::vector<scoped_refptr<VideoFrameBuffer>> LibvpxVp8Encoder::PrepareBuffers(
 
   // Prepare `raw_images_` from `mapped_buffer` and, if simulcast, scaled
   // versions of `buffer`.
-  std::vector<scoped_refptr<VideoFrameBuffer>> prepared_buffers;
+  absl::InlinedVector<scoped_refptr<VideoFrameBuffer>, kMaxSimulcastStreams>
+      prepared_buffers;
   SetRawImagePlanes(&raw_images_[0], mapped_buffer.get());
   prepared_buffers.push_back(mapped_buffer);
   for (size_t i = 1; i < encoders_.size(); ++i) {

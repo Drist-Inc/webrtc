@@ -14,6 +14,7 @@
 #include <memory>
 #include <optional>
 
+#include "api/environment/environment.h"
 #include "api/rtc_event_log/rtc_event_log.h"
 #include "api/transport/network_types.h"
 #include "api/units/data_rate.h"
@@ -75,7 +76,17 @@ std::optional<DataRate> ProbeBitrateEstimator::HandleProbeAndEstimateBitrate(
 
   EraseOldClusters(packet_feedback.receive_time);
 
-  AggregatedCluster* cluster = &clusters_[cluster_id];
+  AggregatedCluster* cluster = nullptr;
+  for (auto& entry : clusters_) {
+    if (entry.first == cluster_id) {
+      cluster = &entry.second;
+      break;
+    }
+  }
+  if (!cluster) {
+    clusters_.emplace_back(cluster_id, AggregatedCluster{});
+    cluster = &clusters_.back().second;
+  }
 
   if (packet_feedback.sent_packet.send_time < cluster->first_send) {
     cluster->first_send = packet_feedback.sent_packet.send_time;
@@ -122,7 +133,8 @@ std::optional<DataRate> ProbeBitrateEstimator::HandleProbeAndEstimateBitrate(
                      << "]"
                         " [receive interval: "
                      << ToString(receive_interval) << "]";
-    if (event_log_) {
+    if (event_log_ &&
+        event_log_ != &webrtc_create_environment_internal::DefaultEventLog()) {
       event_log_->Log(std::make_unique<RtcEventProbeResultFailure>(
           cluster_id, ProbeFailureReason::kInvalidSendReceiveInterval));
     }
@@ -159,7 +171,8 @@ std::optional<DataRate> ProbeBitrateEstimator::HandleProbeAndEstimateBitrate(
                      << ToString(receive_rate) << " / " << ToString(send_rate)
                      << " = " << ratio << " > kMaxValidRatio ("
                      << kMaxValidRatio << ")]";
-    if (event_log_) {
+    if (event_log_ &&
+        event_log_ != &webrtc_create_environment_internal::DefaultEventLog()) {
       event_log_->Log(std::make_unique<RtcEventProbeResultFailure>(
           cluster_id, ProbeFailureReason::kInvalidSendReceiveRatio));
     }
@@ -183,7 +196,8 @@ std::optional<DataRate> ProbeBitrateEstimator::HandleProbeAndEstimateBitrate(
     RTC_DCHECK_GT(send_rate, receive_rate);
     res = kTargetUtilizationFraction * receive_rate;
   }
-  if (event_log_) {
+  if (event_log_ &&
+      event_log_ != &webrtc_create_environment_internal::DefaultEventLog()) {
     event_log_->Log(
         std::make_unique<RtcEventProbeResultSuccess>(cluster_id, res.bps()));
   }
@@ -199,12 +213,18 @@ ProbeBitrateEstimator::FetchAndResetLastEstimatedBitrate() {
 }
 
 void ProbeBitrateEstimator::EraseOldClusters(Timestamp timestamp) {
-  for (auto it = clusters_.begin(); it != clusters_.end();) {
-    if (it->second.last_receive + kMaxClusterHistory < timestamp) {
-      it = clusters_.erase(it);
-    } else {
-      ++it;
+  size_t write = 0;
+  for (size_t read = 0; read < clusters_.size(); ++read) {
+    if (!(clusters_[read].second.last_receive + kMaxClusterHistory <
+          timestamp)) {
+      if (write != read) {
+        clusters_[write] = clusters_[read];
+      }
+      ++write;
     }
+  }
+  while (clusters_.size() > write) {
+    clusters_.pop_back();
   }
 }
 }  // namespace webrtc

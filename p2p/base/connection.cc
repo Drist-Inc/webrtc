@@ -487,16 +487,23 @@ void Connection::DeregisterReceivedPacketCallback() {
 
 void Connection::OnReadPacket(const ReceivedIpPacket& packet) {
   RTC_DCHECK_RUN_ON(network_thread_);
+  const std::span<const uint8_t> payload = packet.payload();
+  constexpr size_t kMagicCookieOffset =
+      kStunTransactionIdOffset - kStunMagicCookieLength;
+  const bool maybe_stun =
+      payload.size() >= kStunHeaderSize && (payload.size() % 4) == 0 &&
+      GetBE32(payload.subspan(kMagicCookieOffset, 4)) == kStunMagicCookie;
+
   std::unique_ptr<IceMessage> msg;
   std::string remote_ufrag;
   const SocketAddress& addr(remote_candidate_.address());
-  if (!port_->GetStunMessage(packet.payload(), addr, &msg, &remote_ufrag)) {
+  if (!maybe_stun || !port_->GetStunMessage(payload, addr, &msg, &remote_ufrag)) {
     // The packet did not parse as a valid STUN message
     // This is a data packet, pass it along.
     last_data_received_ = env_.clock().CurrentTime();
     UpdateReceiving(last_data_received_);
-    recv_rate_tracker_.Update(packet.payload().size(), last_data_received_);
-    stats_.recv_total_bytes += packet.payload().size();
+    recv_rate_tracker_.Update(payload.size(), last_data_received_);
+    stats_.recv_total_bytes += payload.size();
     stats_.packets_received++;
     if (received_packet_callback_) {
       received_packet_callback_(this, packet);

@@ -893,10 +893,10 @@ DataRate LossBasedBweV2::GetCandidateBandwidthUpperBound() const {
   return candidate_bandwidth_upper_bound;
 }
 
-std::vector<LossBasedBweV2::ChannelParameters> LossBasedBweV2::GetCandidates(
-    bool in_alr) const {
+absl::InlinedVector<LossBasedBweV2::ChannelParameters, 8>
+LossBasedBweV2::GetCandidates(bool in_alr) const {
   ChannelParameters best_estimate = current_best_estimate_;
-  std::vector<DataRate> bandwidths;
+  absl::InlinedVector<DataRate, 8> bandwidths;
   for (double candidate_factor : config_->candidate_factors) {
     bandwidths.push_back(candidate_factor *
                          best_estimate.loss_limited_bandwidth);
@@ -927,14 +927,15 @@ std::vector<LossBasedBweV2::ChannelParameters> LossBasedBweV2::GetCandidates(
 
   const DataRate candidate_bandwidth_upper_bound =
       GetCandidateBandwidthUpperBound();
+  const DataRate max_bw =
+      std::max(best_estimate.loss_limited_bandwidth,
+               candidate_bandwidth_upper_bound);
 
-  std::vector<ChannelParameters> candidates;
+  absl::InlinedVector<ChannelParameters, 8> candidates;
   candidates.resize(bandwidths.size());
   for (size_t i = 0; i < bandwidths.size(); ++i) {
     ChannelParameters candidate = best_estimate;
-    candidate.loss_limited_bandwidth =
-        std::min(bandwidths[i], std::max(best_estimate.loss_limited_bandwidth,
-                                         candidate_bandwidth_upper_bound));
+    candidate.loss_limited_bandwidth = std::min(bandwidths[i], max_bw);
     candidate.inherent_loss = GetFeasibleInherentLoss(candidate);
     candidates[i] = candidate;
   }
@@ -950,34 +951,33 @@ LossBasedBweV2::Derivatives LossBasedBweV2::GetDerivatives(
       continue;
     }
 
-    double loss_probability = GetLossProbability(
+    const double loss_probability = GetLossProbability(
         channel_parameters.inherent_loss,
         channel_parameters.loss_limited_bandwidth, observation.sending_rate);
+    const double one_minus_p = 1.0 - loss_probability;
+    const double p2 = loss_probability * loss_probability;
+    const double q2 = one_minus_p * one_minus_p;
 
-    double temporal_weight =
+    const double temporal_weight =
         temporal_weights_[(num_observations_ - 1) - observation.id];
     if (config_->use_byte_loss_rate) {
+      const double lost_kb = ToKiloBytes(observation.lost_size);
+      const double recv_kb =
+          ToKiloBytes(observation.size - observation.lost_size);
       derivatives.first +=
           temporal_weight *
-          ((ToKiloBytes(observation.lost_size) / loss_probability) -
-           (ToKiloBytes(observation.size - observation.lost_size) /
-            (1.0 - loss_probability)));
+          ((lost_kb / loss_probability) - (recv_kb / one_minus_p));
       derivatives.second -=
-          temporal_weight *
-          ((ToKiloBytes(observation.lost_size) /
-            std::pow(loss_probability, 2)) +
-           (ToKiloBytes(observation.size - observation.lost_size) /
-            std::pow(1.0 - loss_probability, 2)));
+          temporal_weight * ((lost_kb / p2) + (recv_kb / q2));
     } else {
       derivatives.first +=
           temporal_weight *
           ((observation.num_lost_packets / loss_probability) -
-           (observation.num_received_packets / (1.0 - loss_probability)));
+           (observation.num_received_packets / one_minus_p));
       derivatives.second -=
           temporal_weight *
-          ((observation.num_lost_packets / std::pow(loss_probability, 2)) +
-           (observation.num_received_packets /
-            std::pow(1.0 - loss_probability, 2)));
+          ((observation.num_lost_packets / p2) +
+           (observation.num_received_packets / q2));
     }
   }
 
@@ -1050,19 +1050,29 @@ double LossBasedBweV2::GetObjective(
     double temporal_weight =
         temporal_weights_[(num_observations_ - 1) - observation.id];
     if (config_->use_byte_loss_rate) {
-      objective +=
-          temporal_weight *
-          ((ToKiloBytes(observation.lost_size) * std::log(loss_probability)) +
-           (ToKiloBytes(observation.size - observation.lost_size) *
-            std::log(1.0 - loss_probability)));
+      const DataSize received_size = observation.size - observation.lost_size;
+      double log_term = 0.0;
+      if (!observation.lost_size.IsZero()) {
+        log_term += ToKiloBytes(observation.lost_size) *
+                    std::log(loss_probability);
+      }
+      if (!received_size.IsZero()) {
+        log_term += ToKiloBytes(received_size) *
+                    std::log(1.0 - loss_probability);
+      }
+      objective += temporal_weight * log_term;
       objective +=
           temporal_weight * high_bandwidth_bias * ToKiloBytes(observation.size);
     } else {
-      objective +=
-          temporal_weight *
-          ((observation.num_lost_packets * std::log(loss_probability)) +
-           (observation.num_received_packets *
-            std::log(1.0 - loss_probability)));
+      double log_term = 0.0;
+      if (observation.num_lost_packets != 0) {
+        log_term += observation.num_lost_packets * std::log(loss_probability);
+      }
+      if (observation.num_received_packets != 0) {
+        log_term += observation.num_received_packets *
+                    std::log(1.0 - loss_probability);
+      }
+      objective += temporal_weight * log_term;
       objective +=
           temporal_weight * high_bandwidth_bias * observation.num_packets;
     }
@@ -1160,7 +1170,8 @@ bool LossBasedBweV2::PushBackObservation(
       // Only treat a late arrival as reordering recovery when the receive time
       // is unambiguous. A same-SSRC retransmission reuses the sequence number
       // of a lost packet and must not erase the recorded loss.
-      if (!packet.ambiguous_receive_time) {
+      if (!packet.ambiguous_receive_time &&
+          !partial_observation_.lost_packets.empty()) {
         partial_observation_.lost_packets.erase(
             packet.sent_packet.sequence_number);
       }
@@ -1197,15 +1208,17 @@ bool LossBasedBweV2::PushBackObservation(
       observation.num_packets - observation.num_lost_packets;
   observation.sending_rate =
       GetSendingRate(partial_observation_.size / observation_duration);
-  for (auto const& [key, packet_size] : partial_observation_.lost_packets) {
-    observation.lost_size += packet_size;
-  }
+  observation.lost_size = partial_observation_.lost_packets.TotalSize();
   observation.size = partial_observation_.size;
   observation.id = num_observations_++;
   observations_[observation.id % config_->observation_window_size] =
       observation;
 
-  partial_observation_ = PartialObservation();
+  // Reset fields while keeping `lost_packets` hash table capacity to avoid
+  // per-observation heap churn.
+  partial_observation_.num_packets = 0;
+  partial_observation_.size = DataSize::Zero();
+  partial_observation_.lost_packets.clear();
   UpdateAverageReportedLossRatio();
   CalculateInstantUpperBound();
   return true;
@@ -1229,7 +1242,10 @@ bool LossBasedBweV2::CanKeepIncreasingState(DataRate estimate) const {
 }
 
 DataRate LossBasedBweV2::GetMedianSendingRate() const {
-  std::vector<DataRate> sending_rates;
+  absl::InlinedVector<DataRate, 16> sending_rates;
+  if (observations_.size() > 16) {
+    sending_rates.reserve(observations_.size());
+  }
   for (const Observation& observation : observations_) {
     if (!observation.IsInitialized() || !IsValid(observation.sending_rate) ||
         observation.sending_rate.IsZero()) {

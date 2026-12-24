@@ -14,9 +14,11 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <utility>
 #include <vector>
 
+#include "api/environment/environment.h"
 #include "api/field_trials_view.h"
 #include "api/network_state_predictor.h"
 #include "api/rtc_event_log/rtc_event_log.h"
@@ -102,7 +104,53 @@ DelayBasedBwe::Result DelayBasedBwe::IncomingPacketFeedbackVector(
     bool in_alr) {
   RTC_DCHECK_RUNS_SERIALIZED(&network_race_);
 
-  auto packet_feedback_vector = msg.SortedByReceiveTime();
+  bool all_received_and_sorted = true;
+  for (size_t i = 0; i < msg.packet_feedbacks.size(); ++i) {
+    const PacketResult& fb = msg.packet_feedbacks[i];
+    if (!fb.IsReceived() ||
+        (i > 0 &&
+         PacketResult::ReceiveTimeOrder()(fb, msg.packet_feedbacks[i - 1]))) {
+      all_received_and_sorted = false;
+      break;
+    }
+  }
+  if (all_received_and_sorted) {
+    return IncomingPacketFeedbackVector(msg.feedback_time, msg.packet_feedbacks,
+                                        acked_bitrate, probe_bitrate,
+                                        std::move(network_estimate), in_alr);
+  }
+
+  sorted_feedbacks_.clear();
+  if (sorted_feedbacks_.capacity() < msg.packet_feedbacks.size()) {
+    sorted_feedbacks_.reserve(msg.packet_feedbacks.size());
+  }
+  for (const PacketResult& fb : msg.packet_feedbacks) {
+    if (fb.IsReceived()) {
+      sorted_feedbacks_.push_back(fb);
+    }
+  }
+  if (!std::is_sorted(sorted_feedbacks_.begin(), sorted_feedbacks_.end(),
+                      PacketResult::ReceiveTimeOrder())) {
+    std::sort(sorted_feedbacks_.begin(), sorted_feedbacks_.end(),
+              PacketResult::ReceiveTimeOrder());
+  }
+  return IncomingPacketFeedbackVector(msg.feedback_time, sorted_feedbacks_,
+                                      acked_bitrate, probe_bitrate,
+                                      std::move(network_estimate), in_alr);
+}
+
+DelayBasedBwe::Result DelayBasedBwe::IncomingPacketFeedbackVector(
+    Timestamp feedback_time,
+    std::span<const PacketResult> packet_feedback_vector,
+    std::optional<DataRate> acked_bitrate,
+    std::optional<DataRate> probe_bitrate,
+    std::optional<NetworkStateEstimate> network_estimate,
+    bool in_alr) {
+  RTC_DCHECK_RUNS_SERIALIZED(&network_race_);
+  RTC_DCHECK(std::is_sorted(packet_feedback_vector.begin(),
+                            packet_feedback_vector.end(),
+                            PacketResult::ReceiveTimeOrder()));
+
   // TODO(holmer): An empty feedback vector here likely means that
   // all acks were too late and that the send time history had
   // timed out. We should reduce the rate when this occurs.
@@ -125,12 +173,13 @@ DelayBasedBwe::Result DelayBasedBwe::IncomingPacketFeedbackVector(
     if (packet_feedback.ambiguous_receive_time) {
       continue;
     }
-    IncomingPacketFeedback(packet_feedback, msg.feedback_time);
+    IncomingPacketFeedback(packet_feedback, feedback_time);
+    BandwidthUsage curr_detector_state = active_delay_detector_->State();
     if (prev_detector_state == BandwidthUsage::kBwUnderusing &&
-        active_delay_detector_->State() == BandwidthUsage::kBwNormal) {
+        curr_detector_state == BandwidthUsage::kBwNormal) {
       recovered_from_overuse = true;
     }
-    prev_detector_state = active_delay_detector_->State();
+    prev_detector_state = curr_detector_state;
   }
 
   if (delayed_feedback) {
@@ -142,7 +191,7 @@ DelayBasedBwe::Result DelayBasedBwe::IncomingPacketFeedbackVector(
   rate_control_.SetNetworkStateEstimate(network_estimate);
   return MaybeUpdateEstimate(acked_bitrate, probe_bitrate,
                              std::move(network_estimate),
-                             recovered_from_overuse, in_alr, msg.feedback_time);
+                             recovered_from_overuse, in_alr, feedback_time);
 }
 
 void DelayBasedBwe::IncomingPacketFeedback(const PacketResult& packet_feedback,
@@ -253,7 +302,8 @@ DelayBasedBwe::Result DelayBasedBwe::MaybeUpdateEstimate(
       detector_state != prev_state_) {
     DataRate bitrate = result.updated ? result.target_bitrate : prev_bitrate_;
 
-    if (event_log_) {
+    if (event_log_ &&
+        event_log_ != &webrtc_create_environment_internal::DefaultEventLog()) {
       event_log_->Log(std::make_unique<RtcEventBweUpdateDelayBased>(
           bitrate.bps(), detector_state));
     }

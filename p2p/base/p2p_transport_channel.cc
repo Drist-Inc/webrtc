@@ -1929,10 +1929,17 @@ int P2PTransportChannel::SendPacket(const char* data,
 
   packets_sent_++;
   last_sent_packet_id_ = options.packet_id;
-  AsyncSocketPacketOptions modified_options(options);
-  modified_options.info_signaled_after_sent.packet_type = PacketType::kData;
-  int sent = selected_connection_->Send(
-      std::span(reinterpret_cast<const uint8_t*>(data), len), modified_options);
+  int sent;
+  if (options.info_signaled_after_sent.packet_type == PacketType::kData) {
+    sent = selected_connection_->Send(
+        std::span(reinterpret_cast<const uint8_t*>(data), len), options);
+  } else {
+    AsyncSocketPacketOptions modified_options(options);
+    modified_options.info_signaled_after_sent.packet_type = PacketType::kData;
+    sent = selected_connection_->Send(
+        std::span(reinterpret_cast<const uint8_t*>(data), len),
+        modified_options);
+  }
   if (sent <= 0) {
     RTC_DCHECK(sent < 0);
     error_ = selected_connection_->GetError();
