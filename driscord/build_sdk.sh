@@ -408,8 +408,12 @@ ARCHIVE="$OUT_DIR/obj/$ARCHIVE_NAME"
 [ -f "$ARCHIVE" ] || die "GN completed but $ARCHIVE was not produced"
 # Include undefined symbols so a dangling high-bit-depth reference fails here too.
 "$SOURCE_DIR/third_party/llvm-build/Release+Asserts/bin/llvm-nm" --quiet -gj "$ARCHIVE" \
-    | awk '/^_?dav1d_.*_8bpc/ { low=1 } /^_?dav1d_.*_16bpc/ { high=1 }
-           END { exit !(low && !high) }' || die "Expected only 8-bit dav1d in $ARCHIVE"
+    | awk '/^_?dav1d_.*_8bpc/ { low=1 }
+           /^_?dav1d_.*_16bpc/ { high_dav1d=1 }
+           /^_?av1_highbd_inv_txfm_add_(sse4_1|avx2|neon)$/ { high_aom=1 }
+           /^_?ff_h264_.*_10_(mmxext|sse2|ssse3|sse4|avx)$/ { high_h264=1 }
+           END { exit !(low && !high_dav1d && !high_aom && !high_h264) }' \
+    || die "Expected only 8-bit dav1d/H.264 and lowbd libaom in $ARCHIVE"
 if [ "$TARGET" = android ]; then
     cp "$OUT_DIR/lib.java/sdk/android/libwebrtc.jar" "$OUT_DIR/libwebrtc.jar"
 fi
