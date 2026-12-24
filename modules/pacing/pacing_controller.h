@@ -191,6 +191,16 @@ class PacingController {
   // effect.
   void SetProbingEnabled(bool enabled);
 
+  // Returns true if the controller has queued packets, active probing,
+  // keepalives, or padding that require a scheduled ProcessPackets() wakeup
+  // even if no new packets are enqueued.
+  bool NeedsScheduledWakeup() const;
+
+  // Returns true when NextSendTime() reflects an actionable probe deadline
+  // (not paused and not backed off after a failed probe attempt), so
+  // kMaxEarlyProbeProcessing may safely be applied.
+  bool HasActionableProbeDeadline() const;
+
   // Returns the next time we expect ProcessPackets() to be called.
   Timestamp NextSendTime() const;
 
@@ -210,6 +220,7 @@ class PacingController {
 
  private:
   TimeDelta UpdateTimeAndGetElapsed(Timestamp now);
+  void FastForwardIdleClock(Timestamp now);
   bool ShouldSendKeepalive(Timestamp now) const;
 
   // Updates the number of bytes that can be sent for the next time interval.

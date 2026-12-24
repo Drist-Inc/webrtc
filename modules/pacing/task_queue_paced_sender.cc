@@ -86,6 +86,9 @@ TaskQueuePacedSender::~TaskQueuePacedSender() {
 void TaskQueuePacedSender::SetAllowProbeWithoutMediaPacket(bool allow) {
   RTC_DCHECK_RUN_ON(task_queue_);
   pacing_controller_.SetAllowProbeWithoutMediaPacket(allow);
+  if (allow) {
+    PostMaybeProcessPackets();
+  }
 }
 
 void TaskQueuePacedSender::EnsureStarted() {
@@ -110,6 +113,7 @@ void TaskQueuePacedSender::CreateProbeClusters(
 void TaskQueuePacedSender::Pause() {
   RTC_DCHECK_RUN_ON(task_queue_);
   pacing_controller_.Pause();
+  PostMaybeProcessPackets();
 }
 
 void TaskQueuePacedSender::Resume() {
@@ -238,7 +242,8 @@ void TaskQueuePacedSender::OnStatsUpdated(const Stats& stats) {
 }
 
 void TaskQueuePacedSender::PostMaybeProcessPackets() {
-  if (pacing_controller_.QueueSizePackets() == 0) {
+  if (!is_started_ || is_shutdown_ ||
+      !pacing_controller_.NeedsScheduledWakeup()) {
     return;
   }
   task_queue_->PostTask(SafeTask(safety_.flag(), [this]() {
@@ -271,7 +276,7 @@ void TaskQueuePacedSender::MaybeProcessPackets(
   RTC_DCHECK(next_send_time.IsFinite());
   const Timestamp now = clock_->CurrentTime();
   TimeDelta early_execute_margin =
-      pacing_controller_.IsProbing()
+      pacing_controller_.HasActionableProbeDeadline()
           ? PacingController::kMaxEarlyProbeProcessing
           : TimeDelta::Zero();
 
@@ -282,7 +287,7 @@ void TaskQueuePacedSender::MaybeProcessPackets(
     RTC_DCHECK(next_send_time.IsFinite());
 
     // Probing state could change. Get margin after process packets.
-    early_execute_margin = pacing_controller_.IsProbing()
+    early_execute_margin = pacing_controller_.HasActionableProbeDeadline()
                                ? PacingController::kMaxEarlyProbeProcessing
                                : TimeDelta::Zero();
   }
@@ -296,9 +301,16 @@ void TaskQueuePacedSender::MaybeProcessPackets(
     next_process_time_ = Timestamp::MinusInfinity();
   }
 
-  // Do not hold back in probing.
+  // Do not arm a periodic idle timer when the controller has no queued packets,
+  // active probes, keepalives, or padding scheduled. Future enqueue or state
+  // transitions will re-enter MaybeProcessPackets().
+  if (!pacing_controller_.NeedsScheduledWakeup()) {
+    return;
+  }
+
+  // Do not hold back in actionable probing.
   TimeDelta hold_back_window = TimeDelta::Zero();
-  if (!pacing_controller_.IsProbing()) {
+  if (!pacing_controller_.HasActionableProbeDeadline()) {
     hold_back_window = max_hold_back_window_;
     DataRate pacing_rate = pacing_controller_.pacing_rate();
     if (max_hold_back_window_in_packets_ != kNoPacketHoldback &&

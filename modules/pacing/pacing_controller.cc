@@ -178,6 +178,12 @@ void PacingController::SetPacingRates(DataRate pacing_rate,
 
 void PacingController::SetPacerConfig(PacerConfig pacer_config) {
   RTC_DCHECK(pacer_config.time_window.IsFinite());
+  const Timestamp now = CurrentTime();
+  if (!NeedsScheduledWakeup()) {
+    // Settle elapsed idle time and drain residual debt at the previous rates
+    // before updating pacing/padding configuration.
+    FastForwardIdleClock(now);
+  }
   if (pacer_config.pad_rate() > pacer_config.data_rate()) {
     RTC_LOG(LS_WARNING) << "Padding rate " << pacer_config.pad_rate().kbps()
                         << "kbps is higher than the pacing rate "
@@ -190,7 +196,7 @@ void PacingController::SetPacerConfig(PacerConfig pacer_config) {
   pacing_rate_ = pacer_config.data_rate();
   send_burst_interval_ = pacer_config.time_window;
 
-  MaybeUpdateMediaRateDueToLongQueue(CurrentTime());
+  MaybeUpdateMediaRateDueToLongQueue(now);
 
   RTC_LOG(LS_VERBOSE) << "bwe:pacer_updated pacing_kbps=" << pacing_rate_.kbps()
                       << " padding_budget_kbps=" << padding_rate_.kbps();
@@ -238,14 +244,18 @@ void PacingController::EnqueuePacket(std::unique_ptr<RtpPacketToSend> packet) {
     // If queue is empty, we need to "fast-forward" the last process time,
     // so that we don't use passed time as budget for sending the first new
     // packet.
-    Timestamp target_process_time = now;
-    Timestamp next_send_time = NextSendTime();
-    if (next_send_time.IsFinite()) {
-      // There was already a valid planned send time, such as a keep-alive.
-      // Use that as last process time only if it's prior to now.
-      target_process_time = std::min(now, next_send_time);
+    if (!NeedsScheduledWakeup()) {
+      FastForwardIdleClock(now);
+    } else {
+      Timestamp target_process_time = now;
+      Timestamp next_send_time = NextSendTime();
+      if (next_send_time.IsFinite()) {
+        // There was already a valid planned send time, such as a keep-alive.
+        // Use that as last process time only if it's prior to now.
+        target_process_time = std::min(now, next_send_time);
+      }
+      UpdateBudgetWithElapsedTime(UpdateTimeAndGetElapsed(target_process_time));
     }
-    UpdateBudgetWithElapsedTime(UpdateTimeAndGetElapsed(target_process_time));
   }
   packet_queue_.Push(now, std::move(packet));
   seen_first_packet_ = true;
@@ -328,6 +338,32 @@ TimeDelta PacingController::UpdateTimeAndGetElapsed(Timestamp now) {
   return elapsed_time;
 }
 
+void PacingController::FastForwardIdleClock(Timestamp now) {
+  // No periodic timer was running during genuine idle. Advance
+  // `last_process_time_` directly to `now` (if `now` is ahead) and drain any
+  // residual debt without leaving the clock stuck at a stale 500 ms keepalive
+  // boundary or logging an unexpected-elapsed-time warning.
+  if (last_process_time_.IsFinite() && now > last_process_time_) {
+    TimeDelta elapsed = now - last_process_time_;
+    last_process_time_ = now;
+    if (elapsed > kMaxElapsedTime) {
+      // A sharp rate reduction immediately before silence can leave more than
+      // `kMaxElapsedTime` of media debt at the new rate. Bound `elapsed` by
+      // the actual debt-drain duration (+ 1 us for rounding) so debt drains
+      // accurately without risking DataRate * TimeDelta overflow.
+      TimeDelta drain_bound = kMaxElapsedTime;
+      if (!media_debt_.IsZero() && adjusted_media_rate_ > DataRate::Zero()) {
+        drain_bound = std::max(drain_bound, media_debt_ / adjusted_media_rate_ +
+                                                TimeDelta::Micros(1));
+      }
+      elapsed = std::min(elapsed, drain_bound);
+    }
+    UpdateBudgetWithElapsedTime(elapsed);
+  } else if (last_process_time_.IsMinusInfinity()) {
+    last_process_time_ = now;
+  }
+}
+
 bool PacingController::ShouldSendKeepalive(Timestamp now) const {
   if (send_padding_if_silent_ || paused_ || congested_ || !seen_first_packet_) {
     // We send a padding packet every 500 ms to ensure we won't get stuck in
@@ -337,6 +373,17 @@ bool PacingController::ShouldSendKeepalive(Timestamp now) const {
     }
   }
   return false;
+}
+
+bool PacingController::NeedsScheduledWakeup() const {
+  return !packet_queue_.Empty() || prober_.is_probing() ||
+         (seen_first_packet_ &&
+          (paused_ || congested_ || send_padding_if_silent_ ||
+           padding_rate_ > DataRate::Zero()));
+}
+
+bool PacingController::HasActionableProbeDeadline() const {
+  return !paused_ && prober_.is_probing() && !probing_send_failure_;
 }
 
 Timestamp PacingController::NextSendTime() const {
@@ -431,6 +478,13 @@ void PacingController::ProcessPackets() {
       }
     }
     OnPacketSent(RtpPacketMediaType::kPadding, keepalive_data_sent, now);
+    if (!paused_ && !congested_ && prober_.is_probing() &&
+        probing_send_failure_) {
+      // A failed pre-media probe falls back to the 500 ms keepalive deadline.
+      // Clear the failure latch when that deadline arrives so the probe gets a
+      // bounded retry instead of being deferred indefinitely.
+      probing_send_failure_ = false;
+    }
   }
 
   if (paused_) {
