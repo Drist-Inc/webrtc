@@ -1,6 +1,9 @@
 # Driscord WebRTC
 
-The fork retains Google WebRTC history through `b9d8abadc582c0e2980fff664ab24fd3f1781625`.
+Fork of upstream [Google WebRTC (`webrtc.googlesource.com/src`)](https://webrtc.googlesource.com/src),
+preserving full upstream Git history through commit
+[`b9d8abadc582c0e2980fff664ab24fd3f1781625`](https://webrtc.googlesource.com/src/+/b9d8abadc582c0e2980fff664ab24fd3f1781625)
+([view in this repository](https://github.com/Drist-Inc/webrtc/commit/b9d8abadc582c0e2980fff664ab24fd3f1781625)).
 The next four commits through `d4a3a409f3` import the common, Linux,
 Windows and Android changes from Driscord `df22ef0a`. They include stereo RED, Opus
 DRED, VP8 buffer reuse, desktop capture and platform build fixes.
