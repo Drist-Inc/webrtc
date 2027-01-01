@@ -71,6 +71,7 @@
 #include "rtc_base/numerics/sequence_number_unwrapper.h"
 #include "rtc_base/system/no_unique_address.h"
 #include "rtc_base/thread_annotations.h"
+#include "video/av1_loss_recovery.h"
 #include "video/buffered_frame_decryptor.h"
 #include "video/sframe_video_receive_delegate.h"
 #include "video/unique_timestamp_counter.h"
@@ -427,6 +428,7 @@ class RtpVideoStreamReceiver2 : public RecoveredPacketReceiver,
   // TODO(tommi): Consider std::optional<NackRequester> instead of unique_ptr
   // since nack is usually configured.
   std::unique_ptr<NackRequester> nack_module_ RTC_GUARDED_BY(network_queue_);
+  Av1LossRecovery av1_loss_recovery_ RTC_GUARDED_BY(network_queue_);
 
   video_coding::PacketBuffer packet_buffer_ RTC_GUARDED_BY(network_queue_);
   bool sframe_required_by_negotiation_ RTC_GUARDED_BY(network_queue_) = false;

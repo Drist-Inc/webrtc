@@ -34,6 +34,7 @@ rtc_library("video_stream_encoder_interface") {
 
 rtc_library("video") {
   sources = [
+    "av1_loss_recovery.h",
     "buffered_frame_decryptor.cc",
     "buffered_frame_decryptor.h",
     "call_stats2.cc",

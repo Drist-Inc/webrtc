@@ -287,6 +287,15 @@ void NackRequester::UpdateRtt(int64_t rtt_ms) {
   rtt_ = TimeDelta::Millis(rtt_ms);
 }
 
+std::optional<NackRequester::NackStatus> NackRequester::OldestNack() const {
+  RTC_DCHECK_RUN_ON(worker_thread_);
+  if (NackListEmpty()) {
+    return std::nullopt;
+  }
+  const NackInfo& oldest = nack_list_[nack_list_head_];
+  return NackStatus{oldest.seq_num, oldest.retries};
+}
+
 NackRequester::NackList::iterator NackRequester::NackListLowerBound(
     uint16_t seq_num) {
   return std::lower_bound(nack_list_.begin() + nack_list_head_,

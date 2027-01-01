@@ -14,6 +14,7 @@
 #include <stdint.h>
 
 #include <cstddef>
+#include <optional>
 #include <vector>
 
 #include "api/field_trials_view.h"
@@ -83,6 +84,13 @@ class NackRequester final : public NackRequesterBase {
 
   void ClearUpTo(uint16_t seq_num);
   void UpdateRtt(int64_t rtt_ms);
+
+  struct NackStatus {
+    uint16_t seq_num;
+    int retries;
+  };
+  // Snapshot of the oldest outstanding request in sequence number order.
+  std::optional<NackStatus> OldestNack() const;
 
  private:
   // Which fields to consider when deciding which packet to nack in

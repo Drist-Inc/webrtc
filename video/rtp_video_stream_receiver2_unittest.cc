@@ -2118,6 +2118,94 @@ TEST_F(RtpVideoStreamReceiver2Test, RequestKeyframeWhenPacketBufferGetsFull) {
   EXPECT_THAT(rtcp_packet_parser_.pli()->num_packets(), Eq(1));
 }
 
+class Av1PacketLossTest : public RtpVideoStreamReceiver2Test {
+ protected:
+  static constexpr int kMissing = 21;
+  static constexpr int kPacketsPerFrame = 16;
+
+  void SetUp() override {
+    rtp_video_stream_receiver_->AddReceiveCodec(kPayloadType, kVideoCodecAV1,
+                                                {}, /*raw_payload=*/false);
+    rtp_video_stream_receiver_->SetNackHistory(TimeDelta::Seconds(1));
+    rtp_video_stream_receiver_->UpdateRtt(40);
+    rtp_video_stream_receiver_->StartReceive();
+
+    // The depacketizer adds the OBU size field to the frame header.
+    std::vector<uint8_t> bitstream(kPacketsPerFrame + 1, 0x42);
+    bitstream[0] = 0x32;
+    bitstream[1] = kPacketsPerFrame - 1;
+    mock_on_complete_frame_callback_.AppendExpectedBitstream(bitstream);
+    EXPECT_CALL(log_, LogProxy(_)).Times(::testing::AnyNumber());
+    EXPECT_CALL(mock_transport_, SendRtcp).Times(::testing::AnyNumber());
+    EXPECT_CALL(mock_on_complete_frame_callback_, DoOnCompleteFrame)
+        .WillRepeatedly([this](EncodedFrame* frame) {
+          continuous_id_ = frame->Id();
+          rtp_video_stream_receiver_->FrameContinuous(frame->Id());
+        });
+  }
+
+  void SendPacket(int index) {
+    const int part = index % kPacketsPerFrame;
+    const bool last = part == kPacketsPerFrame - 1;
+    // One fragmented frame OBU (W=1). Only the first frame starts a sequence.
+    uint8_t payload[] = {0xd0, 0x42};
+    if (part == 0) {
+      payload[0] = index == 0 ? 0x58 : 0x50;
+      payload[1] = 0x30;
+    } else if (last) {
+      payload[0] = 0x90;
+    }
+    RtpPacketReceived packet;
+    packet.SetSsrc(config_.rtp.remote_ssrc);
+    packet.SetPayloadType(kPayloadType);
+    packet.SetSequenceNumber(100 + index);
+    packet.SetTimestamp(90'000 + (index / kPacketsPerFrame) * 720);
+    packet.set_arrival_time(env_.clock().CurrentTime());
+    packet.set_payload_type_frequency(90'000);
+    packet.SetMarker(last);
+    packet.SetPayload(payload);
+    rtp_video_stream_receiver_->OnRtpPacket(packet);
+    if (last)
+      time_controller_.AdvanceTime(TimeDelta::Millis(8));
+  }
+
+  void SendFrames(int first, int end) {
+    for (int i = first * kPacketsPerFrame; i < end * kPacketsPerFrame; ++i) {
+      if (i != kMissing)
+        SendPacket(i);
+    }
+  }
+
+  std::optional<int64_t> continuous_id_;
+};
+
+TEST_F(Av1PacketLossTest, RequestsOneKeyframeBeforePacketBufferOverflows) {
+  SendFrames(0, 36);
+  ASSERT_TRUE(continuous_id_);
+  EXPECT_GE(rtcp_packet_parser_.nack()->num_packets(), 4);
+  EXPECT_EQ(rtcp_packet_parser_.pli()->num_packets(), 0);
+  // InsertFrame may report the same last continuous picture repeatedly.
+  rtp_video_stream_receiver_->FrameContinuous(*continuous_id_);
+  SendFrames(36, 50);
+  EXPECT_EQ(rtcp_packet_parser_.pli()->num_packets(), 1);
+  // Keep the gap open past the cooldown without wrapping the packet buffer.
+  time_controller_.AdvanceTime(TimeDelta::Seconds(1));
+  rtp_video_stream_receiver_->FrameContinuous(*continuous_id_);
+  SendFrames(50, 115);
+  EXPECT_EQ(rtcp_packet_parser_.pli()->num_packets(), 1);
+}
+
+TEST_F(Av1PacketLossTest, LatePacketRestoresContinuityWithoutKeyframeRequest) {
+  SendFrames(0, 30);
+  ASSERT_TRUE(continuous_id_);
+  const auto before = *continuous_id_;
+  EXPECT_GE(rtcp_packet_parser_.nack()->num_packets(), 4);
+  SendPacket(kMissing);
+  EXPECT_GT(*continuous_id_, before);
+  SendFrames(30, 80);
+  EXPECT_EQ(rtcp_packet_parser_.pli()->num_packets(), 0);
+}
+
 TEST_F(RtpVideoStreamReceiver2Test, SinkGetsRtpNotifications) {
   rtp_video_stream_receiver_->StartReceive();
 

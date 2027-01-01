@@ -454,6 +454,7 @@ void RtpVideoStreamReceiver2::SetReceiveCodecs(
 void RtpVideoStreamReceiver2::RemoveReceiveCodecs() {
   RTC_DCHECK_RUN_ON(network_queue_);
 
+  av1_loss_recovery_ = {};
   pt_codec_params_.clear();
   payload_type_map_.clear();
   packet_buffer_.ResetSpsPpsIdrIsH264Keyframe();
@@ -698,6 +699,7 @@ std::optional<int64_t> RtpVideoStreamReceiver2::UnwrapSequenceNumberOrRecover(
     video_structure_frame_id_.reset();
     stashed_packets_.clear();
     frame_history_.clear();
+    av1_loss_recovery_ = {};
     spare_frame_ = {};
     last_received_rtp_system_time_.reset();
     last_received_keyframe_rtp_system_time_.reset();
@@ -910,10 +912,27 @@ RtpVideoStreamReceiver2::OnReceivedPayloadData(
   rtcp_feedback_buffer_.SendBufferedRtcpFeedback();
   frame_counter_.Add(packet->timestamp);
 
+  const bool av1_marker = rtp_packet.Marker() && !rtp_packet.recovered() &&
+                          packet->codec() == kVideoCodecAV1 &&
+                          packet->seq_num() == newest_media_seq_num_;
   if (h26x_packet_buffer_ && UseH26xPacketBuffer(packet->codec())) {
     OnInsertedPacket(h26x_packet_buffer_->InsertPacket(std::move(packet)));
   } else {
     OnInsertedPacket(packet_buffer_.InsertPacket(std::move(packet)));
+  }
+  if (av1_marker && receiving_ && nack_module_ &&
+      current_codec_ == kVideoCodecAV1 && last_received_rtp_system_time_) {
+    const Timestamp now = *last_received_rtp_system_time_;
+    const bool receiving_keyframe =
+        last_received_keyframe_rtp_system_time_ &&
+        now - *last_received_keyframe_rtp_system_time_ < max_wait_for_keyframe_;
+    if (av1_loss_recovery_.ShouldRequestKeyFrame(
+            now, rtp_packet.SequenceNumber(), GetUniqueFramesSeen(),
+            nack_module_->OldestNack(), receiving_keyframe)) {
+      RTC_LOG(LS_WARNING) << "AV1 frame chain stalled after repeated NACKs; "
+                             "requesting a keyframe";
+      RequestKeyFrame();
+    }
   }
   return generic_descriptor_state == kNewVideoStructure ? StashResult::kUnstash
                                                         : StashResult::kIgnore;
@@ -963,6 +982,7 @@ void RtpVideoStreamReceiver2::OnRtpPacket(const RtpPacketReceived& packet) {
 
 void RtpVideoStreamReceiver2::RequestKeyFrame() {
   RTC_DCHECK_RUN_ON(network_queue_);
+  av1_loss_recovery_.OnKeyFrameRequest(env_.clock().CurrentTime());
   if (keyframe_request_method_ == KeyFrameReqMethod::kPliRtcp) {
     rtp_rtcp_->SendPictureLossIndication();
   } else if (keyframe_request_method_ == KeyFrameReqMethod::kFirRtcp) {
@@ -1121,6 +1141,7 @@ void RtpVideoStreamReceiver2::OnAssembledFrame(
         reference_finder_ = std::make_unique<RtpFrameReferenceFinder>(
             &env_.field_trials(),
             last_completed_picture_id_ + std::numeric_limits<uint16_t>::max());
+        av1_loss_recovery_ = {};
         current_codec_ = frame->codec_type();
       } else {
         // Old frame from before the codec switch, discard it.
@@ -1253,6 +1274,7 @@ void RtpVideoStreamReceiver2::SetNackHistory(TimeDelta history) {
   RTC_DCHECK_RUN_ON(network_queue_);
   if (history.ms() == 0) {
     nack_module_.reset();
+    av1_loss_recovery_ = {};
   } else if (!nack_module_) {
     nack_module_ = std::make_unique<NackRequester>(
         network_queue_, nack_periodic_processor_, &env_.clock(),
@@ -1712,6 +1734,9 @@ void RtpVideoStreamReceiver2::FrameContinuous(int64_t picture_id) {
   auto it = frame_history_.find(picture_id);
   if (it != frame_history_.end()) {
     nack_module_->ClearUpTo(it->second.last_seq_num);
+    if (current_codec_ == kVideoCodecAV1) {
+      av1_loss_recovery_.OnContinuousFrame(picture_id);
+    }
   }
 }
 
@@ -1786,6 +1811,7 @@ void RtpVideoStreamReceiver2::StopReceive() {
                                         /*remb_candidate=*/false);
   }
   receiving_ = false;
+  av1_loss_recovery_ = {};
 }
 
 void RtpVideoStreamReceiver2::InsertSpsPpsIntoTracker(uint8_t payload_type) {

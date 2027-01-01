@@ -121,6 +121,31 @@ TEST_F(TestNackRequester, WrappingSeqNum) {
   EXPECT_EQ(0, sent_nacks_[1]);
 }
 
+TEST_F(TestNackRequester, OldestNackTracksRetriesAcrossSequenceNumberWrap) {
+  NackRequester& nack_module = CreateNackModule(TimeDelta::Millis(1));
+  const auto expect_oldest = [&](uint16_t seq_num, int retries) {
+    const auto oldest = nack_module.OldestNack();
+    ASSERT_TRUE(oldest.has_value());
+    EXPECT_EQ(oldest->seq_num, seq_num);
+    EXPECT_EQ(oldest->retries, retries);
+  };
+
+  EXPECT_FALSE(nack_module.OldestNack().has_value());
+  nack_module.OnReceivedPacket(0xfffd);
+  nack_module.OnReceivedPacket(1);
+  expect_oldest(0xfffe, 1);
+
+  clock_->AdvanceTimeMilliseconds(kDefaultRttMs);
+  ASSERT_TRUE(WaitForSendNack());
+  expect_oldest(0xfffe, 2);
+  nack_module.OnReceivedPacket(0xfffe);
+  expect_oldest(0xffff, 2);
+  nack_module.ClearUpTo(0);
+  expect_oldest(0, 2);
+  nack_module.OnReceivedPacket(0);
+  EXPECT_FALSE(nack_module.OldestNack().has_value());
+}
+
 TEST_F(TestNackRequester, ResendNack) {
   NackRequester& nack_module = CreateNackModule(TimeDelta::Millis(1));
   nack_module.OnReceivedPacket(1);
