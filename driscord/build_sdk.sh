@@ -14,6 +14,24 @@ export DEPOT_TOOLS_UPDATE=0
 shopt -s nullglob
 
 TARGET="${DRISCORD_WEBRTC_TARGET:-linux}"
+SKIP_SYNC="${DRISCORD_WEBRTC_SKIP_SYNC:-0}"
+PREPARE_CI=""
+if (( $# )); then
+    [[ $# == 3 && "$1" == --prepare-ci && ( "$2" == desktop || "$2" == android ) ]] \
+        || die "usage: $0 --prepare-ci {desktop|android} EXISTING_VOLUME"
+    [[ "$SKIP_SYNC" == 0 ]] || die "--prepare-ci needs network access and DRISCORD_WEBRTC_SKIP_SYNC=0"
+    [[ -d "$3" ]] || die "cannot access CI volume $3"
+    volume="$(CDPATH= cd -- "$3" && pwd -P)" || die "cannot access CI volume $3"
+    PREPARE_CI="$2"
+    if [[ "$PREPARE_CI" == desktop ]]; then
+        TARGET=linux
+        [[ ! -L "$volume/fork" ]] || die "refusing to prepare through symlink $volume/fork"
+        DRISCORD_WEBRTC_CHECKOUT_ROOT="$volume/fork/tree"
+    else
+        TARGET=android
+        DRISCORD_WEBRTC_CHECKOUT_ROOT="$volume/tree-android-fork"
+    fi
+fi
 PATCH_ROOT="$DRISCORD_DIR/patches"
 OPUS_BUILD_GN="$DRISCORD_DIR/opus/BUILD.gn"
 DEPOT_TOOLS_REVISION="$(tr -d '[:space:]' < "$DRISCORD_DIR/depot_tools_revision.txt")"
@@ -24,11 +42,17 @@ WEBRTC_BUILD_PATCHES=("$PATCH_ROOT"/common/build/*.patch "$PATCH_ROOT"/"$TARGET"
 DEPOT_TOOLS_DIR="${DRISCORD_DEPOT_TOOLS_DIR:-$REPO_ROOT/.cache/depot_tools}"
 CHECKOUT_ROOT="${DRISCORD_WEBRTC_CHECKOUT_ROOT:-$REPO_ROOT/.cache/webrtc-checkout}"
 SOURCE_DIR="$CHECKOUT_ROOT/src"
+LLVM_DIR="$SOURCE_DIR/third_party/llvm-build/Release+Asserts"
+WINDOWS_BUILTINS="windows/clang_rt.builtins-x86_64.lib"
+MACOS_BUILTINS="darwin/libclang_rt.osx.a"
 
 check_checkout() {
-    local dir="$1"
-    [ -e "$dir/.git" ] && [ "$(git -C "$dir" rev-parse --show-toplevel)" = "$(cd "$dir" && pwd -P)" ] \
-        || die "expected a standalone Git checkout at $dir"
+    local dir="$1" top
+    [[ -d "$dir" ]] || die "missing checkout directory $dir (target=$TARGET, uid=$UID). Check the WebRTC volume mount"
+    [[ -x "$dir" && -r "$dir" ]] || die "cannot access checkout directory $dir (uid=$UID)"
+    [[ -e "$dir/.git" ]] || die "missing Git metadata at $dir/.git. Restore the prepared checkout on the CI host"
+    top="$(git -C "$dir" rev-parse --show-toplevel)" || die "cannot resolve Git root at $dir (uid=$UID)"
+    [[ "$top" -ef "$dir" ]] || die "unexpected Git root '$top' for $dir"
 }
 
 check_source() {
@@ -44,8 +68,16 @@ check_source() {
         || die "Chromium build checkout does not match fork DEPS ($build_revision)"
 }
 
+compiler_builtins() {
+    local files=("$LLVM_DIR"/lib/clang/*/lib/"$1")
+    [[ ${#files[@]} == 1 && -f "${files[0]}" ]] || die "expected one $1 runtime in $LLVM_DIR/lib/clang"
+    printf '%s\n' "${files[0]}"
+}
+
 export CCACHE_BASEDIR="$CHECKOUT_ROOT" CCACHE_NOHASHDIR=1
-command -v ccache >/dev/null || die "ccache is required"
+if [[ -z "$PREPARE_CI" ]]; then
+    command -v ccache >/dev/null || die "ccache is required"
+fi
 
 case "$TARGET" in
 linux)
@@ -72,7 +104,7 @@ windows)
 target_cpu="x64"'
     OUT_NAME="driscord-release-win"
     ARCHIVE_NAME="webrtc.lib"
-    BUILTINS_NAME="windows/clang_rt.builtins-x86_64.lib"
+    BUILTINS_NAME="$WINDOWS_BUILTINS"
     ;;
 mac)
     OUT_DIR="${DRISCORD_WEBRTC_OUT_DIR:-$SOURCE_DIR/out/driscord-release-mac}"
@@ -98,20 +130,21 @@ mac_sdk_official_version=\"$MACOS_SDK_VERSION\"
 mac_sdk_official_build_version=\"$MACOS_SDK_BUILD\""
     OUT_NAME="driscord-release-mac"
     ARCHIVE_NAME="libwebrtc.a"
-    BUILTINS_NAME="darwin/libclang_rt.osx.a"
+    BUILTINS_NAME="$MACOS_BUILTINS"
     ;;
 android)
+    GCLIENT_TARGET_OS="android"
     OUT_DIR="${DRISCORD_WEBRTC_OUT_DIR:-$SOURCE_DIR/out/driscord-release-android}"
     SDK_ROOT="${DRISCORD_WEBRTC_SDK_ROOT:-$REPO_ROOT/.cache/webrtc-sdk-android}"
-    ANDROID_NDK="${ANDROID_NDK_ROOT:?the android target needs ANDROID_NDK_ROOT (NDK 27.2.12479018)}"
-    ANDROID_NDK="$(cd "$ANDROID_NDK" && pwd)"
-    [ -f "$ANDROID_NDK/source.properties" ] || die "Android NDK source.properties is missing"
-    ANDROID_NDK_REVISION="$(sed -n 's/^Pkg.Revision[[:space:]]*=[[:space:]]*//p' \
-        "$ANDROID_NDK/source.properties" | tr -d '\r[:space:]')"
-    [ "$ANDROID_NDK_REVISION" = 27.2.12479018 ] \
-        || die "Android NDK 27.2.12479018 is required to match the Qt kit; got $ANDROID_NDK_REVISION"
-    GCLIENT_TARGET_OS="android"
-    GN_TARGET_ARGS="target_os=\"android\"
+    if [[ -z "$PREPARE_CI" ]]; then
+        ANDROID_NDK="${ANDROID_NDK_ROOT:?the android target needs ANDROID_NDK_ROOT (NDK 27.2.12479018)}"
+        ANDROID_NDK="$(cd "$ANDROID_NDK" && pwd)"
+        [ -f "$ANDROID_NDK/source.properties" ] || die "Android NDK source.properties is missing"
+        ANDROID_NDK_REVISION="$(sed -n 's/^Pkg.Revision[[:space:]]*=[[:space:]]*//p' \
+            "$ANDROID_NDK/source.properties" | tr -d '\r[:space:]')"
+        [ "$ANDROID_NDK_REVISION" = 27.2.12479018 ] \
+            || die "Android NDK 27.2.12479018 is required to match the Qt kit; got $ANDROID_NDK_REVISION"
+        GN_TARGET_ARGS="target_os=\"android\"
 target_cpu=\"arm64\"
 android_ndk_root=\"$ANDROID_NDK\"
 default_min_sdk_version=28
@@ -122,6 +155,7 @@ rtc_use_pipewire=false
 rtc_enable_android_aaudio=false
 rtc_use_h264=true
 rtc_include_dav1d_in_internal_decoder_factory=true"
+    fi
     OUT_NAME="driscord-release-android"
     ARCHIVE_NAME="libwebrtc.a"
     BUILTINS_NAME="linux/libclang_rt.builtins-aarch64-android.a"
@@ -136,12 +170,29 @@ GCLIENT_SYNC_ARGS=()
 if [ "$TARGET" = android ]; then
     GCLIENT_SYNC_ARGS=(--no-history --shallow)
 fi
-SKIP_SYNC="${DRISCORD_WEBRTC_SKIP_SYNC:-0}"
 NINJA_JOBS="${DRISCORD_NINJA_JOBS:-}"
 
-mkdir -p "$CHECKOUT_ROOT"
-exec 9>"$CHECKOUT_ROOT.driscord-build.lock"
+if [[ -n "$PREPARE_CI" ]]; then
+    [[ ! -L "$CHECKOUT_ROOT" && ! -L "$CHECKOUT_ROOT.driscord-build.lock" ]] \
+        || die "refusing to prepare through symlink at $CHECKOUT_ROOT"
+fi
+if [[ "$SKIP_SYNC" == 1 ]]; then
+    [[ -d "$CHECKOUT_ROOT" ]] || die "missing checkout directory $CHECKOUT_ROOT. Check the WebRTC volume mount"
+else
+    mkdir -p "$CHECKOUT_ROOT"
+fi
+exec 9>>"$CHECKOUT_ROOT.driscord-build.lock"
 flock 9
+
+if [[ -n "$PREPARE_CI" ]]; then
+    first="$(find "$CHECKOUT_ROOT" -mindepth 1 -maxdepth 1 -print -quit)"
+    [[ -z "$first" ]] || die "refusing to prepare non-empty checkout $CHECKOUT_ROOT"
+    DEPOT_TOOLS_DIR="$CHECKOUT_ROOT/depot_tools"
+elif [[ "$SKIP_SYNC" == 1 ]]; then
+    # Validate both mounts before restoring leftovers from an interrupted build.
+    check_checkout "$SOURCE_DIR"
+    check_checkout "$SOURCE_DIR/build"
+fi
 
 OPUS_DIR="$SOURCE_DIR/third_party/opus"
 OPUS_STOCK="$CHECKOUT_ROOT/.driscord-opus-stock"
@@ -157,10 +208,12 @@ restore_third_party() {
         python3 "$DRISCORD_DIR/trim_third_party.py" restore "$SOURCE_DIR" "$TRIM_STATE"
     fi
 }
-restore_third_party
+if [[ -z "$PREPARE_CI" ]]; then
+    restore_third_party
+fi
 
 APPLIED_BUILD_PATCH_DIR="$CHECKOUT_ROOT/.driscord-applied-build-patches"
-if [ -e "$SOURCE_DIR/build/.git" ]; then
+if [[ -z "$PREPARE_CI" && -e "$SOURCE_DIR/build/.git" ]]; then
     check_checkout "$SOURCE_DIR/build"
     git -C "$SOURCE_DIR/build" update-index -q --refresh || true
     if [ -d "$APPLIED_BUILD_PATCH_DIR" ]; then
@@ -204,7 +257,6 @@ fetch_revision() {
 }
 
 if [ "$SKIP_SYNC" = 1 ]; then
-    check_checkout "$SOURCE_DIR"
     git -C "$SOURCE_DIR" diff --quiet HEAD -- || die "WebRTC checkout has local modifications"
     if [ "$(git -C "$SOURCE_DIR" rev-parse HEAD)" != "$REVISION" ]; then
         fetch_revision
@@ -228,7 +280,9 @@ else
     git -C "$SOURCE_DIR" checkout --detach "$REVISION"
     (cd "$CHECKOUT_ROOT" && "$DEPOT_TOOLS_DIR/gclient" config --name=src --unmanaged \
         --custom-var=checkout_configuration=small "$REPO_ROOT")
-    if [ -n "$GCLIENT_TARGET_OS" ]; then
+    if [[ "$PREPARE_CI" == desktop ]]; then
+        printf 'target_os = ["win", "mac"]\n' >> "$CHECKOUT_ROOT/.gclient"
+    elif [ -n "$GCLIENT_TARGET_OS" ]; then
         printf 'target_os = ["%s"]\n' "$GCLIENT_TARGET_OS" >> "$CHECKOUT_ROOT/.gclient"
     fi
     if [ "$TARGET" = android ]; then
@@ -251,6 +305,42 @@ EOF
     check_source
 fi
 
+opus_archive="$CHECKOUT_ROOT/opus-1.6.1.tar.gz"
+opus_checksum() {
+    local sha=6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1
+    printf '%s  %s\n' "$sha" "$1" | sha256sum --check --status
+}
+cache_opus() {
+    if opus_checksum "$opus_archive" 2>/dev/null; then
+        return
+    fi
+    local url=https://downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz
+    if [[ -n "${CI_FETCH_URL:-}" ]]; then
+        url="${CI_FETCH_URL%/}/${url#https://}"
+    fi
+    mkdir -p "$OPUS_STAGING"
+    curl -fsSL --retry 2 "$url" -o "$OPUS_STAGING/opus.tar.gz"
+    opus_checksum "$OPUS_STAGING/opus.tar.gz" || die "Opus source checksum mismatch"
+    mv "$OPUS_STAGING/opus.tar.gz" "$opus_archive"
+}
+
+if [[ -n "$PREPARE_CI" ]]; then
+    for tool in "$SOURCE_DIR/buildtools/linux64/gn" "$SOURCE_DIR/third_party/ninja/ninja" \
+                "$LLVM_DIR"/bin/{clang,clang++,llvm-nm}; do
+        [[ -f "$tool" && -x "$tool" ]] || die "missing executable $tool"
+    done
+    if [[ "$PREPARE_CI" == desktop ]]; then
+        compiler_builtins "$WINDOWS_BUILTINS" >/dev/null
+        compiler_builtins "$MACOS_BUILTINS" >/dev/null
+    else
+        compiler_builtins "$BUILTINS_NAME" >/dev/null
+    fi
+    trap restore_third_party EXIT
+    cache_opus
+    echo "==> Prepared $PREPARE_CI WebRTC checkout at $CHECKOUT_ROOT ($REVISION)"
+    exit 0
+fi
+
 for patch in "${WEBRTC_BUILD_PATCHES[@]}"; do
     if ! git -C "$SOURCE_DIR/build" apply --index --check "$patch" 2>/dev/null; then
         die "cannot safely apply nested build patch $(basename "$patch")"
@@ -267,23 +357,10 @@ if ((${#WEBRTC_BUILD_PATCHES[@]} > 0)); then
     done
 fi
 
-opus_archive="$CHECKOUT_ROOT/opus-1.6.1.tar.gz"
-opus_sha=6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1
-opus_url=https://downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz
-opus_checksum() {
-    printf '%s  %s\n' "$opus_sha" "$1" | sha256sum --check --status
-}
 trap restore_third_party EXIT
 python3 "$DRISCORD_DIR/trim_third_party.py" apply "$SOURCE_DIR" "$TRIM_STATE"
+cache_opus
 mkdir -p "$OPUS_STAGING/src"
-if ! opus_checksum "$opus_archive" 2>/dev/null; then
-    if [[ -n "${CI_FETCH_URL:-}" ]]; then
-        opus_url="${CI_FETCH_URL%/}/${opus_url#https://}"
-    fi
-    curl -fsSL --retry 2 "$opus_url" -o "$OPUS_STAGING/opus.tar.gz"
-    opus_checksum "$OPUS_STAGING/opus.tar.gz" || die "Opus source checksum mismatch"
-    mv "$OPUS_STAGING/opus.tar.gz" "$opus_archive"
-fi
 tar -xzf "$opus_archive" -C "$OPUS_STAGING/src" --strip-components=1
 cp "$OPUS_BUILD_GN" "$OPUS_STAGING/BUILD.gn"
 mv "$OPUS_DIR" "$OPUS_STOCK"
@@ -467,8 +544,7 @@ if [ "$TARGET" = android ]; then
         >> "$SDK_STAGING/src/$OUT_REL/driscord-sdk.sha256"
 fi
 if [ -n "$BUILTINS_NAME" ]; then
-    BUILTINS="$(echo "$SOURCE_DIR"/third_party/llvm-build/Release+Asserts/lib/clang/*/lib/"$BUILTINS_NAME")"
-    [ -f "$BUILTINS" ] || die "$(basename "$BUILTINS_NAME") not found in the checkout"
+    BUILTINS="$(compiler_builtins "$BUILTINS_NAME")"
     cp "$BUILTINS" "$SDK_STAGING/src/$OUT_REL/obj/$(basename "$BUILTINS_NAME")"
     (cd "$SDK_STAGING/src/$OUT_REL/obj" && sha256sum "$(basename "$BUILTINS_NAME")") \
         >> "$SDK_STAGING/src/$OUT_REL/driscord-sdk.sha256"

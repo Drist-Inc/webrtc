@@ -18,6 +18,27 @@ separate `src/build` repository (`driscord/patches/`). Driscord pins the
 published binary SDK SHA-256 digests in `third_party/webrtc.json`. Keep DEPS
 and nested checkouts in sync when rolling upstream.
 
+## Prepare the offline CI checkouts
+
+On the networked Linux CI host, check out the fork revision to build. Run
+these commands from the repository root as the runner's user. Set `VOLUME`
+to the existing directory shared with the offline jobs.
+
+```sh
+DRISCORD_WEBRTC_SKIP_SYNC=0 bash driscord/build_sdk.sh --prepare-ci desktop "$VOLUME"
+DRISCORD_WEBRTC_SKIP_SYNC=0 bash driscord/build_sdk.sh --prepare-ci android "$VOLUME"
+```
+
+Desktop prepares `fork/tree` for Linux, Windows and macOS. Android prepares
+`tree-android-fork`. Each destination must be absent or empty. If a directory
+already contains files, check the volume mount and preserve the existing
+tree before provisioning a replacement.
+
+Preparation syncs the pinned DEPS, checks the Git roots, build tools and
+compiler runtimes, and caches the verified Opus source archive. It stops
+before patching or building. For offline builds, use
+`DRISCORD_WEBRTC_SKIP_SYNC=1` with the platform SDKs installed.
+
 ## RED packetization benchmark
 
 Run from the fork root with a Linux Driscord Release SDK. Set `SDK` to the
