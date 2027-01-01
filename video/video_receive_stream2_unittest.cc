@@ -1369,6 +1369,39 @@ TEST_P(VideoReceiveStream2Test, DependantFramesAreScheduled) {
   video_receive_stream_->Stop();
 }
 
+TEST_P(VideoReceiveStream2Test, CountsBufferedDeltasReleasedByKeyframeOnce) {
+  video_receive_stream_->Start();
+
+  for (int id : {2, 1}) {
+    video_receive_stream_->OnCompleteFrame(test::FakeFrameBuilder()
+                                               .Id(id)
+                                               .PayloadType(kH264PayloadType)
+                                               .Time(RtpTimestampForFrame(id))
+                                               .ReceivedTime(kStartTime)
+                                               .Refs({id - 1})
+                                               .AsLast()
+                                               .Build());
+  }
+  EXPECT_EQ(
+      video_receive_stream_->GetStats().received_frame_counts.delta_frames, 0);
+
+  // The keyframe unlocks both deltas. A duplicate must not count them again.
+  for (int i = 0; i < 2; ++i) {
+    video_receive_stream_->OnCompleteFrame(test::FakeFrameBuilder()
+                                               .Id(0)
+                                               .PayloadType(kH264PayloadType)
+                                               .Time(kFirstRtpTimestamp)
+                                               .ReceivedTime(kStartTime)
+                                               .AsLast()
+                                               .Build());
+    const auto stats = video_receive_stream_->GetStats();
+    EXPECT_EQ(stats.received_frame_counts.key_frames, 1);
+    EXPECT_EQ(stats.received_frame_counts.delta_frames, 2);
+    EXPECT_EQ(stats.network_frame_rate, 3);
+  }
+  video_receive_stream_->Stop();
+}
+
 TEST_P(VideoReceiveStream2Test, FramesScheduledInOrder) {
   video_receive_stream_->Start();
 
@@ -1393,7 +1426,7 @@ TEST_P(VideoReceiveStream2Test, FramesScheduledInOrder) {
                           .AsLast()
                           .Build();
 
-  // Expect frames are decoded in order despite delta_frame1 arriving first.
+  // Expect frames are decoded in order despite delta_frame2 arriving first.
   InSequence seq;
   EXPECT_CALL(mock_decoder_, Decode(test::RtpTimestamp(kFirstRtpTimestamp), _))
       .Times(1);
@@ -1428,6 +1461,9 @@ TEST_P(VideoReceiveStream2Test, FramesScheduledInOrder) {
   // And then a bit later, `delta_frame2` is decoded and rendered.
   EXPECT_THAT(fake_renderer_.WaitForFrame(k30FpsDelay), RenderedFrame());
 
+  const auto counts = video_receive_stream_->GetStats().received_frame_counts;
+  EXPECT_EQ(counts.key_frames, 1);
+  EXPECT_EQ(counts.delta_frames, 2);
   video_receive_stream_->Stop();
 }
 
@@ -1469,6 +1505,8 @@ TEST_P(VideoReceiveStream2Test, WaitsforAllSpatialLayers) {
       .Times(1);
   video_receive_stream_->OnCompleteFrame(std::move(sl2));
   EXPECT_THAT(fake_renderer_.WaitForFrame(TimeDelta::Zero()), RenderedFrame());
+  const auto counts = video_receive_stream_->GetStats().received_frame_counts;
+  EXPECT_EQ(counts.key_frames + counts.delta_frames, 1);
   video_receive_stream_->Stop();
 }
 

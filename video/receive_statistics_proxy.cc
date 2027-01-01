@@ -420,9 +420,8 @@ void ReceiveStatisticsProxy::UpdateFramerate(int64_t now_ms) const {
   RTC_DCHECK_RUN_ON(&main_thread_);
 
   int64_t old_frames_ms = now_ms - kRateStatisticsWindowSizeMs;
-  while (!frame_window_.empty() &&
-         frame_window_.begin()->first < old_frames_ms) {
-    frame_window_.erase(frame_window_.begin());
+  while (!frame_window_.empty() && frame_window_.front() < old_frames_ms) {
+    frame_window_.pop_front();
   }
 
   size_t framerate =
@@ -815,7 +814,18 @@ void ReceiveStatisticsProxy::OnCompleteFrame(bool is_keyframe,
   }
 
   int64_t now_ms = clock_->TimeInMilliseconds();
-  frame_window_.insert(std::make_pair(now_ms, size_bytes));
+  frame_window_.push_back(now_ms);
+  UpdateFramerate(now_ms);
+}
+
+void ReceiveStatisticsProxy::OnAdditionalDeltaFrames(int count) {
+  RTC_DCHECK_RUN_ON(&main_thread_);
+  RTC_DCHECK_GT(count, 0);
+  RTC_DCHECK(!frame_window_.empty());
+  stats_.received_frame_counts.delta_frames += count;
+  // All units released by this insertion share the OnCompleteFrame timestamp.
+  const int64_t now_ms = frame_window_.back();
+  frame_window_.insert(frame_window_.end(), count, now_ms);
   UpdateFramerate(now_ms);
 }
 

@@ -13,6 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <memory>
 #include <optional>
@@ -105,6 +106,7 @@ class ReceiveStatisticsProxy : public VideoStreamBufferControllerStatsObserver,
   void OnCompleteFrame(bool is_keyframe,
                        size_t size_bytes,
                        VideoContentType content_type) override;
+  void OnAdditionalDeltaFrames(int count) override;
   void OnDroppedFrames(uint32_t frames_dropped) override;
   void OnDecodableFrame(TimeDelta jitter_buffer_delay,
                         TimeDelta target_delay,
@@ -194,7 +196,7 @@ class ReceiveStatisticsProxy : public VideoStreamBufferControllerStatsObserver,
   MaxCounter freq_offset_counter_ RTC_GUARDED_BY(main_thread_);
   QpCounters qp_counters_ RTC_GUARDED_BY(main_thread_);
   int64_t avg_rtt_ms_ RTC_GUARDED_BY(main_thread_) = 0;
-  mutable std::map<int64_t, size_t> frame_window_ RTC_GUARDED_BY(main_thread_);
+  mutable std::deque<int64_t> frame_window_ RTC_GUARDED_BY(main_thread_);
   VideoContentType last_content_type_ RTC_GUARDED_BY(&main_thread_);
   VideoCodecType last_codec_type_ RTC_GUARDED_BY(main_thread_);
   std::optional<int64_t> first_frame_received_time_ms_

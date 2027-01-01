@@ -53,6 +53,10 @@ class VideoStreamBufferControllerStatsObserver {
                                size_t size_bytes,
                                VideoContentType content_type) = 0;
 
+  // Called immediately after OnCompleteFrame for additional buffered units
+  // that became continuous with it, without repeating its size or timing.
+  virtual void OnAdditionalDeltaFrames(int) {}
+
   virtual void OnDroppedFrames(uint32_t frames_dropped) = 0;
 
   // `jitter_buffer_delay` is the delay experienced by a single frame,

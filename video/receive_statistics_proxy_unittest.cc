@@ -642,6 +642,25 @@ TEST_F(ReceiveStatisticsProxyTest, GetStatsReportsOnCompleteFrame) {
   EXPECT_EQ(0, stats.received_frame_counts.delta_frames);
 }
 
+TEST_F(ReceiveStatisticsProxyTest, NetworkFrameRateCountsAndExpiresBursts) {
+  statistics_proxy_->OnCompleteFrame(true, 1000, VideoContentType::UNSPECIFIED);
+  statistics_proxy_->OnCompleteFrame(false, 500, VideoContentType::UNSPECIFIED);
+  EXPECT_EQ(2, FlushAndGetStats().network_frame_rate);
+
+  time_controller_.AdvanceTime(TimeDelta::Millis(500));
+  statistics_proxy_->OnCompleteFrame(false, 100, VideoContentType::UNSPECIFIED);
+  statistics_proxy_->OnAdditionalDeltaFrames(2);
+  EXPECT_EQ(5, FlushAndGetStats().network_frame_rate);
+
+  time_controller_.AdvanceTime(TimeDelta::Millis(501));
+  EXPECT_EQ(3, FlushAndGetStats().network_frame_rate);
+  time_controller_.AdvanceTime(TimeDelta::Millis(500));
+  const auto stats = FlushAndGetStats();
+  EXPECT_EQ(0, stats.network_frame_rate);
+  EXPECT_EQ(1, stats.received_frame_counts.key_frames);
+  EXPECT_EQ(4, stats.received_frame_counts.delta_frames);
+}
+
 TEST_F(ReceiveStatisticsProxyTest, GetStatsReportsOnDroppedFrame) {
   unsigned int dropped_frames = 0;
   for (int i = 0; i < 10; ++i) {

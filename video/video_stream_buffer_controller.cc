@@ -154,7 +154,6 @@ std::optional<int64_t> VideoStreamBufferController::InsertFrame(
     std::unique_ptr<EncodedFrame> frame) {
   RTC_DCHECK_RUN_ON(&worker_sequence_checker_);
   FrameMetadata metadata(*frame);
-  int complete_units = buffer_->GetTotalNumberOfContinuousTemporalUnits();
   if (buffer_->InsertFrame(std::move(frame))) {
     RTC_DCHECK(metadata.receive_time) << "Frame receive time must be set!";
     if (metadata.receive_time) {
@@ -164,11 +163,17 @@ std::optional<int64_t> VideoStreamBufferController::InsertFrame(
            .last_spatial_layer = metadata.is_last_spatial_layer,
            .was_retransmitted = metadata.delayed_by_retransmission});
     }
-    if (complete_units < buffer_->GetTotalNumberOfContinuousTemporalUnits()) {
-      timing_->OnContinuousTemporalUnits(buffer_->NewContinuousTemporalUnits(),
-                                         clock_->CurrentTime());
+    const auto units = buffer_->NewContinuousTemporalUnits();
+    if (!units.empty()) {
+      timing_->OnContinuousTemporalUnits(units, clock_->CurrentTime());
       stats_proxy_->OnCompleteFrame(metadata.is_keyframe, metadata.size,
                                     metadata.contentType);
+      if (units.size() > 1) {
+        // A keyframe has no references, so it cannot be waiting in the
+        // buffer for this insertion to make it continuous.
+        stats_proxy_->OnAdditionalDeltaFrames(
+            static_cast<int>(units.size() - 1));
+      }
       MaybeScheduleFrameForRelease();
     }
   }
